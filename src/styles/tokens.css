@@ -1,0 +1,60 @@
+/* Design tokens ported from wireframe-design-request/project/Luna Prototype.dc.html */
+
+body {
+  margin: 0;
+  font-family: "Instrument Sans", system-ui, sans-serif;
+
+  --font-heading: "Sora", sans-serif;
+  --font-mono: ui-monospace, Menlo, monospace;
+
+  --bg: #f2f1ed;
+  --panel: #fdfdfb;
+  --panel2: #f0efe9;
+  --line: #e0ded5;
+  --text: #211f1c;
+  --mut: #87837a;
+
+  --acc: #E8931B;
+  --accL: var(--acc);
+  --accSoft: color-mix(in oklab, var(--acc), transparent 90%);
+
+  --good: #2e7d4f;
+  --goodSoft: color-mix(in oklab, #2e7d4f, transparent 92%);
+  --bad: #b5443a;
+
+  background: var(--bg);
+  color: var(--text);
+}
+
+body.dark {
+  --bg: #131218;
+  --panel: #1b1a22;
+  --panel2: #211f2a;
+  --line: #2d2b38;
+  --text: #eceaf4;
+  --mut: #918da3;
+
+  --accL: color-mix(in oklab, var(--acc), white 35%);
+  --good: #72cf9c;
+  --goodSoft: color-mix(in oklab, #72cf9c, transparent 90%);
+  --bad: #e07a71;
+}
+
+input, button, textarea {
+  font: inherit;
+  color: inherit;
+}
+
+@keyframes blink { 50% { opacity: 0; } }
+@keyframes fadeUp { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes slideIn { from { opacity: 0; transform: translateX(16px); } to { opacity: 1; transform: none; } }
+@keyframes popIn { from { opacity: 0; transform: scale(.96); } to { opacity: 1; transform: none; } }
+@keyframes pulseRing {
+  0% { box-shadow: 0 0 0 0 color-mix(in oklab, var(--bad), transparent 40%); }
+  100% { box-shadow: 0 0 0 12px transparent; }
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes guidePulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in oklab, var(--acc), transparent 35%); }
+  100% { box-shadow: 0 0 0 11px transparent; }
+}

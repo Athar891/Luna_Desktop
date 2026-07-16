@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Luna uses your microphone for voice dictation and Live Share voice conversations. Dictation is transcribed on this device. During Live Share, your voice and the screen you choose to share are sent to OpenAI to power the assistant.</string>
+</dict>
+</plist>

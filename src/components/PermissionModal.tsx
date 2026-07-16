@@ -8,6 +8,11 @@ const CATEGORY_META: Record<string, { icon: IconName; title: string }> = {
   reminders: { icon: "bell", title: "Allow reminders & notifications?" },
   smart_home: { icon: "bulb", title: "Allow smart home control?" },
   email: { icon: "mail", title: "Allow email access?" },
+  workmode: { icon: "folderOpen", title: "Let Luna organize this folder?" },
+  // Phase 10G: the Skill Engine's computer-control category — every actuating skill
+  // (clicking, typing, launching apps) gates on this at the (category, scope) granularity
+  // `permissions::is_granted` already enforces backend-side.
+  computer_control: { icon: "hand", title: "Let Luna control your screen?" },
 };
 
 export function PermissionModal() {
@@ -34,7 +39,7 @@ export function PermissionModal() {
           {pending.scope}
         </span>
         <div style={{ fontSize: 11.5, color: "var(--mut)", lineHeight: 1.5 }}>
-          Scoped to this folder only. You can revoke this anytime in the Privacy dashboard.
+          Scoped to what's shown above only. You can revoke this anytime in the Privacy dashboard.
         </div>
         <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
           <button onClick={allow} style={{ flex: 1, background: "var(--acc)", color: "#fff", border: "none", borderRadius: 9, padding: "9px 0", fontSize: 13, fontWeight: 600, cursor: "pointer" }}>

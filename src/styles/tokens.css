@@ -22,6 +22,13 @@ body {
   --goodSoft: color-mix(in oklab, #2e7d4f, transparent 92%);
   --bad: #b5443a;
 
+  /* Phase 9G: Live Share session-presence gradient — deliberately blue/cyan, distinct from the
+   * app's own orange --acc, since it represents a separate visual system (session presence,
+   * spec §11) from ordinary UI accents. */
+  --live-glow-1: #3b82f6;
+  --live-glow-2: #22d3ee;
+  --live-glowSoft: color-mix(in oklab, var(--live-glow-2), transparent 88%);
+
   background: var(--bg);
   color: var(--text);
 }
@@ -57,4 +64,24 @@ input, button, textarea {
 @keyframes guidePulse {
   0% { box-shadow: 0 0 0 0 color-mix(in oklab, var(--acc), transparent 35%); }
   100% { box-shadow: 0 0 0 11px transparent; }
+}
+
+/* Phase 9G */
+@keyframes waveformSpeak {
+  0%, 100% { height: 4px; }
+  50% { height: 13px; }
+}
+@keyframes liveGradientDrift {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 0.85; }
+}
+@keyframes liveGradientBreathe {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-reduced-motion-static {
+    animation: none !important;
+  }
 }

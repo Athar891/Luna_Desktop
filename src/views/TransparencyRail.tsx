@@ -40,7 +40,7 @@ export function TransparencyRail() {
           {activity.slice(0, 6).map((a, i) => (
             <div key={i} style={{ display: "flex", gap: 7, fontSize: 11, color: "var(--mut)", lineHeight: 1.4 }}>
               <Icon name={a.icon as IconName} size={13} style={{ flex: "none", marginTop: 1 }} />
-              <span style={{ flex: 1 }}>{a.text}</span>
+              <span style={{ flex: 1, minWidth: 0, whiteSpace: "normal", overflowWrap: "anywhere", wordBreak: "break-word" }}>{a.text}</span>
               <span style={{ flex: "none", fontVariantNumeric: "tabular-nums" }}>{formatTime(a.created_at)}</span>
             </div>
           ))}

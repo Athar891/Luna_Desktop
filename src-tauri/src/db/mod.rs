@@ -12,6 +12,13 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0003_permissions", include_str!("../../migrations/0003_permissions.sql")),
     ("0004_memory", include_str!("../../migrations/0004_memory.sql")),
     ("0005_reminders", include_str!("../../migrations/0005_reminders.sql")),
+    ("0006_connectors", include_str!("../../migrations/0006_connectors.sql")),
+    ("0007_workmode", include_str!("../../migrations/0007_workmode.sql")),
+    ("0008_connector_items_gmail_meta", include_str!("../../migrations/0008_connector_items_gmail_meta.sql")),
+    ("0009_connector_items_embedding", include_str!("../../migrations/0009_connector_items_embedding.sql")),
+    ("0010_skills", include_str!("../../migrations/0010_skills.sql")),
+    ("0011_skill_runtime", include_str!("../../migrations/0011_skill_runtime.sql")),
+    ("0012_skill_replan", include_str!("../../migrations/0012_skill_replan.sql")),
 ];
 
 pub struct DbState(pub Mutex<Connection>);

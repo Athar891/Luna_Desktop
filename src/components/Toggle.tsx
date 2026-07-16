@@ -3,6 +3,7 @@ interface ToggleProps {
   onToggle: () => void;
   size?: "sm" | "lg";
   title?: string;
+  dataGuide?: string;
 }
 
 const DIMS = {
@@ -10,12 +11,13 @@ const DIMS = {
   lg: { trackW: 46, trackH: 26, knob: 18, pad: 4 },
 };
 
-export function Toggle({ on, onToggle, size = "sm", title }: ToggleProps) {
+export function Toggle({ on, onToggle, size = "sm", title, dataGuide }: ToggleProps) {
   const d = DIMS[size];
   return (
     <button
       onClick={onToggle}
       title={title}
+      data-guide={dataGuide}
       style={{
         width: d.trackW,
         height: d.trackH,

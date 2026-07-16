@@ -25,6 +25,15 @@ struct TagsResponse {
 #[derive(Debug, Deserialize)]
 struct TagEntry {
     name: String,
+    /// Runtime-reported capability strings (e.g. `"completion"`, `"vision"`, `"embedding"`) —
+    /// present directly on `/api/tags` entries in current Ollama versions (confirmed against a
+    /// live local instance: Ollama 0.30.10 returns `"capabilities": ["completion", "vision"]`
+    /// for an installed `moondream:latest`, and `["completion"]` only for `phi3:mini`/
+    /// `gemma2:2b`). This is real runtime metadata, not a model-name guess — see
+    /// `find_vision_capable_model`, which is the only thing in this codebase that decides
+    /// whether a model may ever receive a screenshot.
+    #[serde(default)]
+    capabilities: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,6 +73,18 @@ pub async fn has_model(client: &reqwest::Client, model: &str) -> anyhow::Result<
     Ok(resp.models.iter().any(|m| m.name == model || m.name.starts_with(&format!("{model}:"))))
 }
 
+/// Finds the first installed model whose runtime-reported `capabilities` include `"vision"` —
+/// evidence-based, never a model-name substring guess (see `vision::ollama_provider`'s module
+/// docs for why `TagEntry.capabilities` is trusted here and nowhere else). Returns `None` if
+/// Ollama is unreachable, the response is malformed, or no installed model reports vision
+/// capability — every one of those is the same "no local vision capability right now" outcome to
+/// every caller, so they are deliberately not distinguished here (the caller only ever needs
+/// `Option`, not a typed error — see `live_share::runtime::VisualGuidanceCapability::resolve`).
+pub async fn find_vision_capable_model(client: &reqwest::Client) -> Option<String> {
+    let resp: TagsResponse = client.get(format!("{BASE_URL}/api/tags")).send().await.ok()?.json().await.ok()?;
+    resp.models.into_iter().find(|m| m.capabilities.iter().any(|c| c == "vision")).map(|m| m.name)
+}
+
 #[derive(Deserialize)]
 struct GenerateResponse {
     response: String,
@@ -80,6 +101,45 @@ pub async fn generate(client: &reqwest::Client, model: &str, prompt: &str) -> an
         .json()
         .await?;
     Ok(resp.response)
+}
+
+/// Extracts and deserializes only the first balanced `{...}` object in `text`, tracking brace
+/// depth (and skipping braces inside string literals) rather than naively spanning first-`{` to
+/// last-`}` — guards against a small model hallucinating a second JSON blob after already
+/// answering correctly, which a naive span would swallow along with the real answer. Shared by
+/// every local-model planner in this codebase (`workmode::plan`, `skills::planner`,
+/// `skills::intent`) — previously duplicated byte-for-byte in each, differing only in the target
+/// deserialize type `T`.
+pub fn extract_json_object<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
+    let bytes = text.as_bytes();
+    let start = text.find('{')?;
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate().skip(start) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return serde_json::from_str(&text[start..=i]).ok();
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Best-effort: if Ollama is installed but not currently running, try launching it as a
@@ -189,4 +249,46 @@ pub async fn chat_stream(
         }
     }
     Ok(full)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Probe {
+        #[serde(default)]
+        value: String,
+    }
+
+    #[test]
+    fn extract_json_object_ignores_a_hallucinated_second_block() {
+        let text = r#"```json
+{"value": "first"}
+```
+Here's a trickier example: {"value": "second"}"#;
+        let parsed: Probe = extract_json_object(text).unwrap();
+        assert_eq!(parsed.value, "first");
+    }
+
+    #[test]
+    fn extract_json_object_ignores_braces_inside_string_values() {
+        let text = r#"{"value": "click { here }"}"#;
+        let parsed: Probe = extract_json_object(text).unwrap();
+        assert_eq!(parsed.value, "click { here }");
+    }
+
+    #[test]
+    fn extract_json_object_returns_none_for_non_json_text() {
+        assert!(extract_json_object::<Probe>("I cannot help with that.").is_none());
+    }
+
+    #[test]
+    fn extract_json_object_defaults_missing_fields_rather_than_rejecting_the_shape() {
+        // A structurally different but still-deserializable object (missing fields default via
+        // `#[serde(default)]`) is accepted — this is a JSON *extraction* boundary, not a
+        // strict-shape validator; validation is each caller's own job (e.g. `validate_plan`).
+        let parsed: Probe = extract_json_object(r#"{"unrelated": true}"#).unwrap();
+        assert_eq!(parsed.value, "");
+    }
 }

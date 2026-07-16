@@ -127,6 +127,15 @@ pub fn create_note(app: tauri::AppHandle, db: State<DbState>, content: String) -
 }
 
 #[tauri::command]
-pub fn smart_home_toggle(_device: String, _action: String) -> Result<(), String> {
-    Err("Home Assistant isn't configured yet — connect it in Settings (coming in a later phase).".into())
+pub async fn smart_home_toggle(db: State<'_, DbState>, device: String, action: String, ha_url: String, ha_token: String) -> Result<(), String> {
+    if ha_url.trim().is_empty() || ha_token.trim().is_empty() {
+        return Err("Home Assistant isn't configured yet — add a URL and token in Settings, or use the mock Home Assistant for testing.".into());
+    }
+    let domain = crate::homeassistant::domain_of(&device)?;
+    let client = reqwest::Client::new();
+    crate::homeassistant::call_service(&client, &ha_url, &ha_token, domain, &action, &device).await?;
+
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    activity::record(&conn, "bulb", &format!("{device} → {action}"))?;
+    Ok(())
 }

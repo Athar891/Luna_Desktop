@@ -14,11 +14,13 @@ pub struct MemoryRow {
     pub created_at: String,
 }
 
-fn embedding_to_blob(v: &[f32]) -> Vec<u8> {
+/// Public so other connector-item embedding consumers (e.g. `gmail::sync`, `gmail_context` in
+/// `commands/chat.rs`) can reuse the same blob encoding rather than duplicating it.
+pub fn embedding_to_blob(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
-fn blob_to_embedding(b: &[u8]) -> Vec<f32> {
+pub fn blob_to_embedding(b: &[u8]) -> Vec<f32> {
     b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 

@@ -49,31 +49,45 @@ fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
 
 const CHUNK_CHARS: usize = 8000;
 
-/// Summarizes `text`, streaming the final answer through the same chat events the
-/// regular chat pipeline uses. Long documents go through a map (per-chunk, silent)
-/// then reduce (streamed) pass; short ones are summarized directly.
-pub async fn summarize(
+/// Answers `user_prompt` using `text` (one or more attached documents, already concatenated)
+/// as context, streaming the final answer through the same chat events the regular chat
+/// pipeline uses. Long documents go through a map (per-chunk, silent, guided by the user's
+/// actual question so extraction stays targeted) then reduce (streamed) pass; short ones are
+/// answered directly. An empty/default `user_prompt` (e.g. "Summarize this document.") works
+/// the same way — it's just another request to answer from the content.
+pub async fn discuss(
     client: &reqwest::Client,
     window: &tauri::Window,
     sid: &str,
     text: &str,
+    user_prompt: &str,
+    style: &str,
     model: &str,
 ) -> anyhow::Result<String> {
     if text.len() <= CHUNK_CHARS {
-        let prompt = format!("Summarize the following document for the user in a short, clear paragraph:\n\n{text}");
+        let prompt = format!(
+            "The user attached the following document(s) as context. Answer their request using ONLY this \
+             content — if it isn't covered, say so honestly rather than guessing. {style}\n\n\
+             Document(s):\n{text}\n\nUser's request: \"{user_prompt}\""
+        );
         return ollama::chat_stream(client, model, vec![ollama::ChatMessage { role: "user".into(), content: prompt }], window, sid).await;
     }
 
     let chunks = chunk_text(text, CHUNK_CHARS);
     let mut partials = Vec::with_capacity(chunks.len());
     for chunk in &chunks {
-        let prompt = format!("Summarize this excerpt from a longer document in 2-3 sentences, focusing on key facts:\n\n{chunk}");
+        let prompt = format!(
+            "The user asked: \"{user_prompt}\". Pull out only the facts from this excerpt of a longer document \
+             that help answer that, in 2-3 sentences. If nothing here is relevant, reply exactly \"Nothing relevant.\"\n\n{chunk}"
+        );
         partials.push(ollama::generate(client, model, &prompt).await?);
     }
 
     let combined = partials.join("\n\n");
-    let final_prompt =
-        format!("Combine these partial summaries of one document into a single coherent summary for the user, 4-6 sentences:\n\n{combined}");
+    let final_prompt = format!(
+        "Using only these excerpts pulled from the attached document(s), answer the user's request: \
+         \"{user_prompt}\" {style}\n\nExcerpts:\n{combined}"
+    );
     ollama::chat_stream(client, model, vec![ollama::ChatMessage { role: "user".into(), content: final_prompt }], window, sid).await
 }
 

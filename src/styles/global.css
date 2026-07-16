@@ -13,3 +13,14 @@ body {
 a {
   color: inherit;
 }
+
+body.overlay-mode {
+  background: transparent !important;
+}
+
+/* Phase 9G: visible keyboard focus for the Live Share Stop control (spec §20). */
+.live-share-stop:focus-visible {
+  outline: 2px solid var(--live-glow-2);
+  outline-offset: 2px;
+}
+

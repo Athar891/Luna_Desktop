@@ -54,6 +54,15 @@ pub fn create_conversation(db: State<DbState>) -> Result<Conversation, String> {
     Ok(Conversation { id, title: "New conversation".into(), created_at })
 }
 
+/// `messages.conversation_id` has `ON DELETE CASCADE` (and `foreign_keys` is enabled on this
+/// connection — see `db::init`), so deleting the conversation row also deletes its messages.
+#[tauri::command]
+pub fn delete_conversation(db: State<DbState>, conversation_id: i64) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM conversations WHERE id = ?1", params![conversation_id]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn get_messages(db: State<DbState>, conversation_id: i64) -> Result<Vec<ChatMessageRow>, String> {
     let conn = db.0.lock().map_err(|e| e.to_string())?;
@@ -122,7 +131,93 @@ fn extract_remembered_fact(content: &str) -> String {
     }
 }
 
-fn style_instruction(reply_len: &str, tone: &str) -> String {
+/// Grounds note-related questions in the synced Notes connector data — otherwise the model
+/// has no way to know what's in the user's notes and will guess. Only titles are synced (no
+/// content, no per-note timestamps), so the prompt is explicit about that limitation rather
+/// than letting the model imply it knows more than it does.
+fn notes_context(conn: &Connection) -> Option<String> {
+    let (connected, last_sync): (bool, Option<String>) =
+        conn.query_row("SELECT connected, last_sync FROM connectors WHERE key = 'notes'", [], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
+    if !connected {
+        return None;
+    }
+
+    let mut stmt = conn.prepare("SELECT title FROM connector_items WHERE connector_key = 'notes' ORDER BY id").ok()?;
+    let titles: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(0)).ok()?.filter_map(|r| r.ok()).collect();
+
+    if titles.is_empty() {
+        return Some("The user's notes app is connected, but no notes have been synced yet.".to_string());
+    }
+
+    let synced_at = last_sync.as_deref().unwrap_or("an unknown time");
+    let listed: Vec<String> = titles.iter().take(50).map(|t| format!("- {t}")).collect();
+    Some(format!(
+        "The user's notes app is connected (last synced {synced_at}). Only note titles are available — not \
+         their content or individual write/edit dates — so be upfront about that if asked for something more \
+         specific than a title. Synced note titles:\n{}",
+        listed.join("\n")
+    ))
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(max).collect();
+        t.push('…');
+        t
+    }
+}
+
+fn format_email(item: &crate::gmail::retrieval::EmailRow) -> String {
+    format!(
+        "Subject: {}\nDate: {}\nLink: {}\nBody: {}",
+        item.title,
+        item.item_date.as_deref().unwrap_or("unknown date"),
+        item.url,
+        truncate_chars(&item.content, 1500)
+    )
+}
+
+/// Grounds Gmail-related chat questions in the synced Gmail connector data — otherwise the
+/// model has no way to answer "what's my latest mail" or content-specific questions and will
+/// guess. Unlike `notes_context`, also checks Internet Access directly (a paused connector
+/// should behave like paused, not silently stale). Retrieval itself (recency-vs-relevance) is
+/// shared with `gmail::retrieval::resolve_one`, used by the draft-reply command, so both
+/// features agree on what "the latest mail" means.
+fn gmail_context(conn: &Connection, message: &str, query_embedding: Option<&[f32]>) -> Option<String> {
+    use crate::gmail::retrieval;
+
+    if !crate::net::internet_access_enabled(conn) {
+        return None;
+    }
+    let connected: bool =
+        conn.query_row("SELECT connected FROM connectors WHERE key = 'gmail'", [], |r| r.get(0)).unwrap_or(false);
+    if !connected {
+        return None;
+    }
+
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM connector_items WHERE connector_key = 'gmail'", [], |r| r.get(0)).unwrap_or(0);
+    if count == 0 {
+        return Some("The user's Gmail is connected, but no emails have been synced yet.".to_string());
+    }
+
+    if retrieval::is_recency_query(message) {
+        let item = retrieval::most_recent(conn, 1).into_iter().next()?;
+        return Some(format!("The user's most recent email (from their connected Gmail inbox):\n{}", format_email(&item)));
+    }
+
+    let items = retrieval::by_relevance(conn, query_embedding, 5);
+    let blocks: Vec<String> = items.iter().map(format_email).collect();
+    let label = if query_embedding.is_some() {
+        "Relevant emails from the user's connected Gmail inbox (ranked by relevance to their question)"
+    } else {
+        "Recent emails from the user's connected Gmail inbox"
+    };
+    Some(format!("{label}:\n\n{}", blocks.join("\n\n")))
+}
+
+pub(crate) fn style_instruction(reply_len: &str, tone: &str) -> String {
     let length = match reply_len {
         "Long" => "Give thorough, detailed replies.",
         "Medium" => "Keep replies a few sentences long.",
@@ -182,6 +277,17 @@ pub async fn send_message(
                 system_prompt.push_str(&format!("\n\nKnown about the user:\n{}", facts.join("\n")));
             }
         }
+        if content.to_lowercase().contains("note") {
+            if let Some(ctx) = notes_context(&conn) {
+                system_prompt.push_str(&format!("\n\n{ctx}"));
+            }
+        }
+        let lc = content.to_lowercase();
+        if lc.contains("email") || lc.contains("mail") || lc.contains("inbox") || lc.contains("gmail") {
+            if let Some(ctx) = gmail_context(&conn, &content, query_embedding.as_deref()) {
+                system_prompt.push_str(&format!("\n\n{ctx}"));
+            }
+        }
         history.insert(0, ChatMessage { role: "system".into(), content: system_prompt });
         (history, uuid::Uuid::new_v4().to_string())
     };
@@ -236,4 +342,146 @@ async fn remember_and_reply(
 
 fn lock(m: &Mutex<Connection>) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
     m.lock().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(include_str!("../../migrations/0001_init.sql")).unwrap();
+        conn.execute_batch(include_str!("../../migrations/0006_connectors.sql")).unwrap();
+        conn.execute_batch(include_str!("../../migrations/0008_connector_items_gmail_meta.sql")).unwrap();
+        conn.execute_batch(include_str!("../../migrations/0009_connector_items_embedding.sql")).unwrap();
+        conn
+    }
+
+    fn internet_on(conn: &Connection) {
+        conn.execute("INSERT INTO settings (key, value) VALUES ('internet_access', 'true')", []).unwrap();
+    }
+
+    fn connect_gmail(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO connectors (key, connected, scope, last_sync, summary) VALUES ('gmail', 1, 'Read-only + draft-only', '2026-07-08 10:00:00', '2 messages synced')",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn no_context_when_notes_connector_not_connected() {
+        let conn = test_conn();
+        conn.execute(
+            "INSERT INTO connectors (key, connected, scope, last_sync, summary) VALUES ('notes', 0, NULL, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        assert!(notes_context(&conn).is_none());
+    }
+
+    #[test]
+    fn no_context_when_notes_connector_row_missing() {
+        let conn = test_conn();
+        assert!(notes_context(&conn).is_none());
+    }
+
+    #[test]
+    fn lists_synced_titles_and_last_sync_when_connected() {
+        let conn = test_conn();
+        conn.execute(
+            "INSERT INTO connectors (key, connected, scope, last_sync, summary) VALUES ('notes', 1, 'Read-only', '2026-07-06 10:00:00', '2 notes synced')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO connector_items (connector_key, title) VALUES ('notes', 'Grocery list')", []).unwrap();
+        conn.execute("INSERT INTO connector_items (connector_key, title) VALUES ('notes', 'Trip planning')", []).unwrap();
+
+        let ctx = notes_context(&conn).unwrap();
+        assert!(ctx.contains("2026-07-06 10:00:00"));
+        assert!(ctx.contains("Grocery list"));
+        assert!(ctx.contains("Trip planning"));
+        assert!(ctx.contains("Only note titles are available"));
+    }
+
+    #[test]
+    fn connected_with_no_synced_items_says_so() {
+        let conn = test_conn();
+        conn.execute(
+            "INSERT INTO connectors (key, connected, scope, last_sync, summary) VALUES ('notes', 1, 'Read-only', NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        let ctx = notes_context(&conn).unwrap();
+        assert!(ctx.contains("no notes have been synced yet"));
+    }
+
+    fn insert_email(conn: &Connection, subject: &str, body: &str, item_date: &str, embedding: Option<&[f32]>) {
+        let blob = embedding.map(memory::embedding_to_blob);
+        conn.execute(
+            "INSERT INTO connector_items (connector_key, title, content, url, external_id, thread_id, item_date, embedding) \
+             VALUES ('gmail', ?1, ?2, 'https://mail.google.com/x', 'id', 'thread', ?3, ?4)",
+            params![subject, body, item_date, blob],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn gmail_context_none_when_not_connected() {
+        let conn = test_conn();
+        internet_on(&conn);
+        assert!(gmail_context(&conn, "what's my latest mail", None).is_none());
+    }
+
+    #[test]
+    fn gmail_context_none_when_connector_row_missing() {
+        let conn = test_conn();
+        internet_on(&conn);
+        assert!(gmail_context(&conn, "what's my latest mail", None).is_none());
+    }
+
+    #[test]
+    fn gmail_context_none_when_internet_off() {
+        let conn = test_conn();
+        connect_gmail(&conn);
+        assert!(gmail_context(&conn, "what's my latest mail", None).is_none());
+    }
+
+    #[test]
+    fn gmail_context_says_so_when_zero_items_synced() {
+        let conn = test_conn();
+        internet_on(&conn);
+        connect_gmail(&conn);
+        let ctx = gmail_context(&conn, "what's my latest mail", None).unwrap();
+        assert!(ctx.contains("no emails have been synced yet"));
+    }
+
+    #[test]
+    fn gmail_context_recency_query_ignores_embedding_similarity() {
+        let conn = test_conn();
+        internet_on(&conn);
+        connect_gmail(&conn);
+        // "close match" is the most similar to the query embedding, but "newest" is the most
+        // recent by item_date — a recency query must return the latter regardless of similarity.
+        insert_email(&conn, "close match", "body a", "2026-07-01T09:00:00+00:00", Some(&[1.0, 0.0, 0.0]));
+        insert_email(&conn, "newest", "body b", "2026-07-08T09:00:00+00:00", Some(&[0.0, 1.0, 0.0]));
+
+        let ctx = gmail_context(&conn, "what's my latest mail?", Some(&[1.0, 0.0, 0.0])).unwrap();
+        assert!(ctx.contains("Subject: newest"));
+        assert!(!ctx.contains("Subject: close match"));
+    }
+
+    #[test]
+    fn gmail_context_content_query_ranks_by_embedding_similarity() {
+        let conn = test_conn();
+        internet_on(&conn);
+        connect_gmail(&conn);
+        insert_email(&conn, "budget numbers", "the numbers are here", "2026-07-01T09:00:00+00:00", Some(&[1.0, 0.0, 0.0]));
+        insert_email(&conn, "unrelated", "totally different topic", "2026-07-08T09:00:00+00:00", Some(&[0.0, 1.0, 0.0]));
+
+        let ctx = gmail_context(&conn, "did Priya send the budget numbers?", Some(&[1.0, 0.0, 0.0])).unwrap();
+        let budget_pos = ctx.find("Subject: budget numbers").unwrap();
+        let unrelated_pos = ctx.find("Subject: unrelated").unwrap();
+        assert!(budget_pos < unrelated_pos);
+    }
 }

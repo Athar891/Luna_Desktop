@@ -10,13 +10,16 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
         "title": "Luna",
         "width": 1280,
         "height": 820,
         "minWidth": 960,
-        "minHeight": 600
+        "minHeight": 600,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
       }
     ],
     "security": {
@@ -28,13 +31,17 @@
     "targets": "all",
     "category": "Productivity",
     "shortDescription": "Local-first AI desktop assistant",
-    "longDescription": "Luna is a privacy-first AI assistant that runs entirely on your device — local chat, memory, and desktop automation with no cloud dependency.",
+    "longDescription": "Luna is a privacy-first AI assistant — local chat, memory, and desktop automation run on your device. Optional connected features, like Live Share screen assistance, send your voice and selected screen content to OpenAI.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "macOS": {
+      "entitlements": "entitlements.plist",
+      "minimumSystemVersion": "14.0"
+    }
   }
 }

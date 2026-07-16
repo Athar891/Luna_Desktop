@@ -19,6 +19,8 @@ const CATEGORY_ICON: Record<string, IconName> = {
   reminders: "bell",
   smart_home: "bulb",
   email: "mail",
+  workmode: "folderOpen",
+  computer_control: "hand",
 };
 
 function categoryLabel(p: PermissionRow): string {
@@ -33,7 +35,8 @@ function formatTime(sqliteUtc: string): string {
 }
 
 export function PrivacyView() {
-  const { modelLabel, asstName } = useAppStore();
+  const { modelLabel, asstName, haUrl, haToken } = useAppStore();
+  const haConfigured = !!haUrl && !!haToken;
   const clearMemories = useMemoryStore((s) => s.deleteAll);
   const [permissions, setPermissions] = useState<PermissionRow[]>([]);
   const [activity, setActivity] = useState<ActivityRow[]>([]);
@@ -95,7 +98,9 @@ export function PrivacyView() {
           <div style={{ display: "flex", alignItems: "center", gap: 10, border: "1px solid var(--line)", background: "var(--panel)", borderRadius: 12, padding: "10px 14px" }}>
             <Icon name="home" size={16} style={{ color: "var(--accL)", flex: "none" }} />
             <span style={{ flex: 1, fontSize: 13 }}>Home Assistant</span>
-            <span style={{ fontSize: 10.5, color: "var(--mut)", border: "1px solid var(--line)", borderRadius: 99, padding: "2px 9px" }}>not configured</span>
+            <span style={{ fontSize: 10.5, color: haConfigured ? "var(--good)" : "var(--mut)", border: `1px solid ${haConfigured ? "var(--good)" : "var(--line)"}`, borderRadius: 99, padding: "2px 9px" }}>
+              {haConfigured ? "configured" : "not configured"}
+            </span>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 10, border: "1px solid var(--line)", background: "var(--panel)", borderRadius: 12, padding: "10px 14px" }}>
             <Icon name="cpu" size={16} style={{ color: "var(--accL)", flex: "none" }} />

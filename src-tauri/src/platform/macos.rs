@@ -109,6 +109,43 @@ fn frontmost_app_pid_and_name() -> Option<(i32, String)> {
     }
 }
 
+/// Cheap (no vision, no AX tree walk, no stable-wait) frontmost-app check — just an NSWorkspace
+/// query. Used by `launch_app`/`focus_window`'s `verify()` so a simple "did the app I just
+/// launched come to the front" check doesn't have to pay for a full `WorldModel::snapshot()`
+/// (which can block for seconds on vision/stable-wait) on the launch hot path.
+pub fn frontmost_app_name() -> Option<String> {
+    frontmost_app_pid_and_name().map(|(_, name)| name)
+}
+
+/// Resolves an application **display name** (e.g. "Safari", "Finder", "System Settings") to its
+/// real, absolute `.app` bundle path via macOS LaunchServices (`NSWorkspace
+/// fullPathForApplication:`), the same API `Spotlight`/`open -a` use internally. Unlike guessing a
+/// path (e.g. always assuming `/System/Applications/<Name>.app`), this finds the app regardless of
+/// which of `/System/Applications`, `/Applications`, `/System/Library/CoreServices`, or a user's
+/// own `~/Applications` it actually lives in — Finder (`/System/Library/CoreServices/Finder.app`)
+/// and Safari (`/Applications/Safari.app`) are exactly the cases a hardcoded-folder guess gets
+/// wrong. Returns `None` when no application with that name is installed.
+pub fn resolve_app_path(name: &str) -> Option<String> {
+    unsafe {
+        autoreleasepool(|| {
+            let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+            // `CFString`/`NSString` are toll-free bridged (identical layout) on macOS, so a
+            // `CFStringRef` can be passed anywhere an `NSString*` argument is expected — the same
+            // trick this file already relies on for `AXTrustedCheckOptionPrompt` (line 49), just
+            // going through `msg_send!` here instead of a plain CF API call.
+            let name_ns = CFString::new(name);
+            let name_ref = name_ns.as_concrete_TypeRef() as id;
+            let path_ns: id = msg_send![workspace, fullPathForApplication: name_ref];
+            let path = nsstring_to_string(path_ns);
+            if path.is_empty() {
+                None
+            } else {
+                Some(path)
+            }
+        })
+    }
+}
+
 pub fn list_guidable_windows() -> Result<Vec<GuidableWindow>, String> {
     if !ax_trusted() {
         return Err("Accessibility permission not granted.".into());
@@ -674,5 +711,29 @@ mod tests {
             Ok(nodes) => eprintln!("[native verification] pid_scoped lookup for app={app_name} pid={pid} succeeded with {} nodes", nodes.len()),
             Err(e) => eprintln!("[native verification] pid_scoped lookup for app={app_name} pid={pid} reported: {e:?}"),
         }
+    }
+
+    /// Native verification for `resolve_app_path` — unlike the AX-gated tests above, this needs
+    /// no Accessibility permission (it's a plain NSWorkspace/LaunchServices query), so it always
+    /// runs. Proves the resolver finds apps that live in genuinely different install locations —
+    /// exactly the case a hardcoded `/System/Applications/<Name>.app` guess gets wrong: Finder
+    /// (`/System/Library/CoreServices`), Safari (`/Applications`), and Calculator/System Settings
+    /// (`/System/Applications`). Run with `cargo test -- --nocapture` to see the resolved paths.
+    #[test]
+    fn native_verification_resolve_app_path_finds_apps_in_different_locations() {
+        for name in ["Finder", "Safari", "Calculator", "System Settings"] {
+            match resolve_app_path(name) {
+                Some(path) => {
+                    eprintln!("[native verification] resolve_app_path({name:?}) = {path:?}");
+                    assert!(std::path::Path::new(&path).exists(), "resolved path for {name:?} does not exist: {path:?}");
+                }
+                None => panic!("resolve_app_path({name:?}) returned None — expected this app to be installed"),
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_app_path_returns_none_for_an_unknown_app_name() {
+        assert_eq!(resolve_app_path("Definitely Not A Real Application Name 12345"), None);
     }
 }

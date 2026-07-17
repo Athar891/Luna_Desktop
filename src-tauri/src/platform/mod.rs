@@ -14,14 +14,14 @@ mod windows;
 #[allow(unused_imports)]
 #[cfg(target_os = "macos")]
 pub use macos::{
-    ax_trusted, list_guidable_windows, read_focused_window_of_frontmost_app, read_focused_window_tree_of_frontmost_app, read_window_summary,
-    read_window_tree, read_window_tree_for_pid, request_ax_trust, AxWindowLookupError,
+    ax_trusted, frontmost_app_name, list_guidable_windows, read_focused_window_of_frontmost_app, read_focused_window_tree_of_frontmost_app,
+    read_window_summary, read_window_tree, read_window_tree_for_pid, request_ax_trust, resolve_app_path, AxWindowLookupError,
 };
 #[allow(unused_imports)]
 #[cfg(not(target_os = "macos"))]
 pub use windows::{
-    ax_trusted, list_guidable_windows, read_focused_window_of_frontmost_app, read_focused_window_tree_of_frontmost_app, read_window_summary,
-    read_window_tree, read_window_tree_for_pid, request_ax_trust, AxWindowLookupError,
+    ax_trusted, frontmost_app_name, list_guidable_windows, read_focused_window_of_frontmost_app, read_focused_window_tree_of_frontmost_app,
+    read_window_summary, read_window_tree, read_window_tree_for_pid, request_ax_trust, resolve_app_path, AxWindowLookupError,
 };
 
 #[derive(Debug, Clone, Serialize)]

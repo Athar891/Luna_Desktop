@@ -150,6 +150,23 @@ struct ActiveRun {
     cancel: CancelToken,
 }
 
+/// How many `goal → launch_app-only plan` entries `SkillEngine::plan_cache` keeps before clearing
+/// itself. The realistic vocabulary of "phrasings that resolve to a pure app launch" is small and
+/// bounded (a handful of installed application names, phrased a handful of ways) — a simple cap
+/// with clear-on-overflow is more than sufficient; no LRU crate needed for this (12.2H).
+const PLAN_CACHE_CAP: usize = 128;
+
+/// The Plan Cache's entire safety boundary (12.2H), pulled out as a pure function so it's directly
+/// unit-testable without a live `SkillEngine` (which — like every phase before this one has found —
+/// can't be cheaply constructed in a unit test; no fake `AppHandle` for the concrete Tauri runtime
+/// type). A plan is cacheable only if it is non-empty and every invocation targets `launch_app` —
+/// the one capability provably safe to replay regardless of screen state, since it carries no
+/// screen-derived detail and its own feasibility/already-frontmost check always re-runs fresh at
+/// resolve time.
+fn is_cacheable_plan(invocations: &[CapabilityInvocation]) -> bool {
+    !invocations.is_empty() && invocations.iter().all(|i| i.capability == "launch_app")
+}
+
 pub struct SkillEngine {
     app: AppHandle,
     ollama: reqwest::Client,
@@ -160,6 +177,14 @@ pub struct SkillEngine {
     registry: Arc<SkillRegistry>,
     capabilities: Arc<CapabilityRegistry>,
     active: tokio::sync::Mutex<Option<ActiveRun>>,
+    /// Phase 12.2H: caches a planner-produced `Vec<CapabilityInvocation>` keyed by the (intent-
+    /// normalized) goal that produced it, but **only** ever when every invocation in that plan
+    /// targets `launch_app` — enforced by `cache_plan_if_safe`, not just a naming convention. Safe
+    /// to replay regardless of screen state because a `launch_app` invocation carries no
+    /// screen-derived detail, and `LaunchAppCapability::resolve` always re-runs its feasibility/
+    /// already-frontmost check fresh at resolve time no matter how old the cached invocation list
+    /// is — so caching the *invocations*, never resolved steps, is what makes this safe.
+    plan_cache: tokio::sync::Mutex<std::collections::HashMap<String, Vec<CapabilityInvocation>>>,
 }
 
 impl SkillEngine {
@@ -174,7 +199,40 @@ impl SkillEngine {
         registry: Arc<SkillRegistry>,
         capabilities: Arc<CapabilityRegistry>,
     ) -> Self {
-        Self { app, ollama, world, coordinate_mapper, overlay, input, registry, capabilities, active: tokio::sync::Mutex::new(None) }
+        Self {
+            app,
+            ollama,
+            world,
+            coordinate_mapper,
+            overlay,
+            input,
+            registry,
+            capabilities,
+            active: tokio::sync::Mutex::new(None),
+            plan_cache: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Phase 12.2H — a cache hit skips the planner LLM call entirely; the caller still runs the
+    /// returned invocations through the normal `run_plan → resolve` path, so feasibility/already-
+    /// frontmost checks always happen fresh regardless of cache age.
+    pub async fn cached_plan(&self, goal: &str) -> Option<Vec<CapabilityInvocation>> {
+        self.plan_cache.lock().await.get(goal).cloned()
+    }
+
+    /// Inserts `invocations` under `goal` only if `is_cacheable_plan` accepts it — an explicit
+    /// runtime assertion, not just a naming convention, so no future capability can enter this
+    /// cache by accident. Clears the whole cache on overflow rather than implementing LRU
+    /// eviction — simple, and the cap is generous enough that this should be rare in practice.
+    pub async fn cache_plan_if_safe(&self, goal: &str, invocations: &[CapabilityInvocation]) {
+        if !is_cacheable_plan(invocations) {
+            return;
+        }
+        let mut cache = self.plan_cache.lock().await;
+        if cache.len() >= PLAN_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(goal.to_string(), invocations.to_vec());
     }
 
     pub fn registry(&self) -> &Arc<SkillRegistry> {
@@ -231,12 +289,15 @@ impl SkillEngine {
     /// resulting concrete skill steps as a multi-step plan run. Rejects a plan whose resolved
     /// step count exceeds `MAX_STEPS`.
     pub async fn plan_capabilities(&self, invocations: &[CapabilityInvocation], request: Option<&str>, mode: RunMode) -> Result<i64, SkillError> {
+        let resolve_start = std::time::Instant::now();
         let mut resolved_steps = Vec::new();
         for invocation in invocations {
             let steps = self.capabilities.resolve(invocation, &self.world).await?;
             resolved_steps.extend(steps);
         }
+        let resolve_ms = resolve_start.elapsed().as_millis() as u64;
         let resolved_steps = dedup_adjacent_steps(resolved_steps);
+        tracing::info!(resolve_ms, step_count = resolved_steps.len(), "plan_capabilities: resolved");
         if resolved_steps.len() > MAX_STEPS {
             return Err(SkillError::PreconditionFailed(format!("plan exceeds MAX_STEPS ({} > {MAX_STEPS})", resolved_steps.len())));
         }
@@ -328,7 +389,9 @@ impl SkillEngine {
             Ok(mut summary) if summary.status == "done" => {
                 let journal = runtime::DbJournal::new(self.app.clone());
                 if let Ok(Some(request)) = journal.run_request(run_id) {
+                    let goal_verify_start = std::time::Instant::now();
                     summary.goal_verification = goal_verification::verify_goal_completion(&request, &self.ollama, crate::commands::chat::DEFAULT_MODEL, &self.world).await;
+                    tracing::info!(run_id, goal_verify_ms = goal_verify_start.elapsed().as_millis() as u64, "run: goal verification finished");
                 }
                 Ok(summary)
             }
@@ -407,7 +470,18 @@ impl SkillEngine {
             failed_step.map(|s| s.skill_name.as_str()).unwrap_or("unknown")
         );
 
-        let invocations = planner::plan(&augmented_request, &self.ollama, crate::commands::chat::DEFAULT_MODEL, &self.capabilities, &self.world).await?;
+        // No intent-derived categories available on the replan path (12.2C) — `&[]` shows the
+        // full, unfiltered vocabulary, exactly today's pre-12.2 behavior.
+        let outcome = planner::plan(&augmented_request, &self.ollama, crate::commands::chat::DEFAULT_MODEL, &self.capabilities, &self.world, &[]).await?;
+        let invocations = match outcome {
+            planner::PlanOutcome::Steps(invocations) => invocations,
+            // Phase 12.1: a replan that comes back "unsupported" cannot proceed — there is no
+            // resolved-steps path to build. Reported as a plain execution failure, matching
+            // `replan`'s existing "produced no steps"/precondition failure handling below.
+            planner::PlanOutcome::Unsupported { reason, .. } => {
+                return Err(SkillError::ExecutionFailed(format!("replan found no capability that can recover from this failure: {reason}")));
+            }
+        };
         let mut resolved_steps = Vec::new();
         for invocation in &invocations {
             let steps = self.capabilities.resolve(invocation, &self.world).await?;
@@ -452,6 +526,28 @@ mod tests {
         // Preview is the conservative default — an unrecognized/corrupt `mode` column value
         // must never be silently treated as Auto (which would execute immediately).
         assert_eq!(RunMode::from_db_str("garbage"), RunMode::Preview);
+    }
+
+    // ==== is_cacheable_plan (Phase 12.2H) ====
+
+    fn invocation(capability: &str) -> CapabilityInvocation {
+        CapabilityInvocation { capability: capability.to_string(), params: serde_json::json!({}) }
+    }
+
+    #[test]
+    fn is_cacheable_plan_accepts_a_pure_launch_app_plan() {
+        assert!(is_cacheable_plan(&[invocation("launch_app")]));
+    }
+
+    #[test]
+    fn is_cacheable_plan_rejects_a_plan_containing_any_non_launch_app_step() {
+        assert!(!is_cacheable_plan(&[invocation("launch_app"), invocation("click_element")]));
+        assert!(!is_cacheable_plan(&[invocation("organize_folder")]));
+    }
+
+    #[test]
+    fn is_cacheable_plan_rejects_an_empty_plan() {
+        assert!(!is_cacheable_plan(&[]));
     }
 
     // ==== dedup_adjacent_steps (12E) ====

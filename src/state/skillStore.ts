@@ -12,6 +12,7 @@ import {
   type SkillRunMode,
   type SkillRunSummary,
   type SkillStepPayload,
+  type UnsupportedReasonCode,
 } from "../lib/ipc";
 import { usePermissionStore } from "./permissionStore";
 import { useToastStore } from "./toastStore";
@@ -38,6 +39,13 @@ interface SkillState {
   /** Set when planning (12A) determines the request is ambiguous — no run exists yet at this
    *  point, so this is mutually exclusive with `runId` being non-null. */
   clarificationQuestion: string | null;
+  /** Set when planning (Phase 12.1) determines none of Luna's capabilities cover the request — no
+   *  run exists yet at this point, mutually exclusive with `runId` and `clarificationQuestion`.
+   *  Distinct from a clarifying question: this means the request is unambiguous but Luna simply
+   *  can't do it yet, not that more information is needed. */
+  unsupportedReason: string | null;
+  /** Machine-readable companion to `unsupportedReason` (Phase 12.2J) — set/cleared together. */
+  unsupportedCode: UnsupportedReasonCode | null;
 
   executing: boolean;
   resuming: boolean;
@@ -46,7 +54,11 @@ interface SkillState {
 
   setRequest: (v: string) => void;
   setMode: (m: SkillRunMode) => void;
-  plan: () => Promise<void>;
+  /** `alreadyClarified` (Phase 12.2B) is `true` only when `answerClarification` is re-submitting a
+   *  request that already went through one clarification round — see `intent::analyze_intent`'s
+   *  own doc comment (Rust side) for what this enforces. The plain "Plan" button always calls this
+   *  with no argument (defaulting to `false`). */
+  plan: (alreadyClarified?: boolean) => Promise<void>;
   answerClarification: (answer: string) => Promise<void>;
   approve: () => Promise<void>;
   cancelRun: () => Promise<void>;
@@ -106,6 +118,8 @@ export const useSkillStore = create<SkillState>((set, get) => ({
   liveSteps: [],
   progress: null,
   clarificationQuestion: null,
+  unsupportedReason: null,
+  unsupportedCode: null,
 
   executing: false,
   resuming: false,
@@ -115,7 +129,7 @@ export const useSkillStore = create<SkillState>((set, get) => ({
   setRequest: (request) => set({ request }),
   setMode: (mode) => set({ mode }),
 
-  plan: async () => {
+  plan: async (alreadyClarified = false) => {
     const { request, mode } = get();
     if (!request.trim()) return;
 
@@ -126,12 +140,16 @@ export const useSkillStore = create<SkillState>((set, get) => ({
     const allowed = await usePermissionStore.getState().request("computer_control", "screen", "control your screen");
     if (!allowed) return;
 
-    set({ planning: true, error: null, run: null, liveSteps: [], progress: null, clarificationQuestion: null });
+    set({ planning: true, error: null, run: null, liveSteps: [], progress: null, clarificationQuestion: null, unsupportedReason: null, unsupportedCode: null });
     ensureListening(get, set);
     try {
-      const outcome = await skillPlan(request.trim(), mode);
+      const outcome = await skillPlan(request.trim(), mode, alreadyClarified);
       if (outcome.kind === "needs_clarification") {
         set({ planning: false, clarificationQuestion: outcome.question });
+        return;
+      }
+      if (outcome.kind === "unsupported") {
+        set({ planning: false, unsupportedReason: outcome.reason, unsupportedCode: outcome.code });
         return;
       }
       const runId = outcome.run_id;
@@ -154,7 +172,10 @@ export const useSkillStore = create<SkillState>((set, get) => ({
     const { request, clarificationQuestion, plan } = get();
     if (clarificationQuestion == null) return;
     set({ request: buildClarifiedRequest(request, clarificationQuestion, answer), clarificationQuestion: null });
-    await plan();
+    // Phase 12.2B: this request already went through one clarification round — the backend won't
+    // ask a second time even if the model still finds it ambiguous (see `skillPlan`'s own doc
+    // comment), converting that case to an honest `Unsupported` refusal instead of looping.
+    await plan(true);
   },
 
   approve: async () => {
@@ -194,5 +215,5 @@ export const useSkillStore = create<SkillState>((set, get) => ({
     }
   },
 
-  reset: () => set({ request: "", runId: null, liveSteps: [], progress: null, clarificationQuestion: null, run: null, error: null }),
+  reset: () => set({ request: "", runId: null, liveSteps: [], progress: null, clarificationQuestion: null, unsupportedReason: null, unsupportedCode: null, run: null, error: null }),
 }));

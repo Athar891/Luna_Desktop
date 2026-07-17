@@ -40,3 +40,15 @@ pub fn read_window_tree_for_pid(_pid: i32) -> Result<Vec<UiNode>, AxWindowLookup
 pub fn read_focused_window_tree_of_frontmost_app() -> Result<(GuidableWindow, Vec<UiNode>), String> {
     Err("Screen Guidance Mode isn't available on Windows yet.".into())
 }
+
+/// No Windows resolver yet — `launch_app`/`focus_window` on this platform fall back to treating
+/// whatever string they're given as already launchable (see call sites), matching this module's
+/// existing "not yet available" posture for every other platform-specific feature here.
+pub fn resolve_app_path(_name: &str) -> Option<String> {
+    None
+}
+
+/// No Windows implementation yet — mirrors `resolve_app_path` above.
+pub fn frontmost_app_name() -> Option<String> {
+    None
+}

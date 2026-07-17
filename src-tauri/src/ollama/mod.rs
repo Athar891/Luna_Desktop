@@ -90,17 +90,82 @@ struct GenerateResponse {
     response: String,
 }
 
+/// Fixed seed for every deterministic `generate()` call (Phase 12.1D/12.1G,
+/// `docs/intelligent-planner.md`'s stabilization pass). Paired with `temperature: 0` below so that
+/// intent classification, planning, capability resolution (`organize_folder`'s
+/// `workmode::{classify,plan}` calls), and goal verification all produce the same output for the
+/// same input — a real, confirmed source of the "same prompt, different plan" regressions Phase
+/// 12.1 exists to fix (`ollama::generate` previously sent no `options` block at all, so Ollama ran
+/// at its model default, typically `temperature 0.8`). An arbitrary constant, not tuned — its only
+/// job is to be *fixed*, not any particular value.
+const DETERMINISTIC_SEED: i64 = 12100;
+
+/// Pure request-body builder, split out of `generate()` so the deterministic sampling options can
+/// be unit-tested without a network call. `temperature: 0`/`top_p: 1.0` minimize (Ollama does not
+/// formally guarantee bit-for-bit reproducibility across versions/hardware, but this is the
+/// standard "as deterministic as this API gets" configuration) run-to-run variance; `seed` fixes
+/// whatever sampling randomness remains.
+fn build_generate_body(model: &str, prompt: &str) -> serde_json::Value {
+    serde_json::json!({
+        "model": model,
+        "prompt": prompt,
+        "stream": false,
+        "options": { "temperature": 0, "seed": DETERMINISTIC_SEED, "top_p": 1.0 }
+    })
+}
+
 /// Non-streamed, one-shot completion — used for internal steps (e.g. map-reduce
-/// summarization chunks) that shouldn't be shown token-by-token in the chat UI.
+/// summarization chunks) that shouldn't be shown token-by-token in the chat UI. Deterministic
+/// (Phase 12.1): every caller (planner, intent, goal_verification, `workmode::{classify,plan}`,
+/// map-reduce summarization) gets the same fixed sampling options via `build_generate_body` — see
+/// its doc comment for why.
 pub async fn generate(client: &reqwest::Client, model: &str, prompt: &str) -> anyhow::Result<String> {
     let resp: GenerateResponse = client
         .post(format!("{BASE_URL}/api/generate"))
-        .json(&serde_json::json!({ "model": model, "prompt": prompt, "stream": false }))
+        .json(&build_generate_body(model, prompt))
         .send()
         .await?
         .json()
         .await?;
     Ok(resp.response)
+}
+
+/// Why a caller's attempt at `generate_json` produced no usable result — Phase 12.2D. Deliberately
+/// distinguishes the one case worth retrying from the one that isn't, now that `generate` is
+/// deterministic (Phase 12.1D): retrying the *identical* prompt under greedy/temp-0 decoding
+/// reliably reproduces the *identical* response, so retrying a response that came back but didn't
+/// parse is provably pointless — only a genuine transient failure of the request itself (network
+/// hiccup, Ollama momentarily unreachable) can plausibly succeed on a second attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestFailure {
+    /// `generate()` itself returned `Err` — worth retrying.
+    Transient,
+    /// `generate()` returned a response, but no valid JSON object of the expected shape could be
+    /// extracted from it — deterministic, not worth retrying with the same prompt.
+    Unparseable,
+}
+
+impl RequestFailure {
+    /// Is this failure worth spending a retry attempt on? Only `Transient` is — the single shared
+    /// decision `skills::planner::plan` and `skills::intent::analyze_intent` both apply (Phase
+    /// 12.2D), kept here rather than duplicated in each caller since both already depend on this
+    /// type.
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, RequestFailure::Transient)
+    }
+}
+
+/// Shared "call the model, then extract typed JSON" helper — `skills::planner::request_plan` and
+/// `skills::intent::request_intent` both used to independently collapse "network error" and
+/// "response didn't parse" into the same `None`, discarding exactly the distinction a caller needs
+/// to implement a "retry only on transient failure" policy (Phase 12.2D). This makes that
+/// distinction the caller's *only* option, rather than something each call site could
+/// re-lose by accident.
+pub async fn generate_json<T: serde::de::DeserializeOwned>(client: &reqwest::Client, model: &str, prompt: &str) -> Result<T, RequestFailure> {
+    match generate(client, model, prompt).await {
+        Ok(text) => extract_json_object(&text).ok_or(RequestFailure::Unparseable),
+        Err(_) => Err(RequestFailure::Transient),
+    }
 }
 
 /// Extracts and deserializes only the first balanced `{...}` object in `text`, tracking brace
@@ -261,6 +326,20 @@ mod tests {
         value: String,
     }
 
+    // ==== RequestFailure::is_retryable (Phase 12.2D) ====
+
+    #[test]
+    fn transient_failure_is_retryable() {
+        assert!(RequestFailure::Transient.is_retryable());
+    }
+
+    #[test]
+    fn unparseable_failure_is_not_retryable() {
+        // Deterministic under Phase 12.1D's fixed-temperature sampling — retrying the identical
+        // prompt would reliably reproduce the identical unparseable response.
+        assert!(!RequestFailure::Unparseable.is_retryable());
+    }
+
     #[test]
     fn extract_json_object_ignores_a_hallucinated_second_block() {
         let text = r#"```json
@@ -290,5 +369,36 @@ Here's a trickier example: {"value": "second"}"#;
         // strict-shape validator; validation is each caller's own job (e.g. `validate_plan`).
         let parsed: Probe = extract_json_object(r#"{"unrelated": true}"#).unwrap();
         assert_eq!(parsed.value, "");
+    }
+
+    // ==== build_generate_body (Phase 12.1D/12.1G — deterministic sampling) ====
+
+    #[test]
+    fn build_generate_body_sets_temperature_zero() {
+        let body = build_generate_body("phi3:mini", "hello");
+        assert_eq!(body["options"]["temperature"], serde_json::json!(0));
+    }
+
+    #[test]
+    fn build_generate_body_sets_a_fixed_seed() {
+        let body = build_generate_body("phi3:mini", "hello");
+        assert_eq!(body["options"]["seed"], serde_json::json!(DETERMINISTIC_SEED));
+    }
+
+    #[test]
+    fn build_generate_body_is_identical_across_calls_with_the_same_input() {
+        // The whole point: no per-call randomness in the body itself (e.g. no random seed
+        // generation) — two calls with the same model/prompt must produce byte-identical bodies.
+        let a = build_generate_body("phi3:mini", "same prompt");
+        let b = build_generate_body("phi3:mini", "same prompt");
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn build_generate_body_still_carries_model_prompt_and_non_streaming() {
+        let body = build_generate_body("phi3:mini", "hello");
+        assert_eq!(body["model"], serde_json::json!("phi3:mini"));
+        assert_eq!(body["prompt"], serde_json::json!("hello"));
+        assert_eq!(body["stream"], serde_json::json!(false));
     }
 }

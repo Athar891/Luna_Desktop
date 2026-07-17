@@ -1,6 +1,448 @@
 # Luna — Handoff Report
 
-**Written:** 2026-07-16, later session — **Phase 12 (Intelligent Planning & Decision Engine) is complete —
+**Written:** 2026-07-17, latest session — **Phase 12.2 (Planner Intelligence, Performance &
+Workflow Gating) is complete — no new user-visible capabilities, per Rule 1.** The user specified
+this phase directly, after reviewing Phase 12.1's manual-verification checklist: 12.1 made the
+planner *deterministic*; this phase's explicit charter was to make it *intelligent, fast, and
+honest* before Phase 13 introduces any new capabilities. Grounded via three parallel Explore agents
+re-reading the post-12.1 code, then three confirmed user decisions (retry-on-transient-only,
+degrade-to-`Unsupported` instead of guessing, Plan Cache scoped to `launch_app`-only), then
+implemented under the approved plan
+(`/Users/athar/.claude/plans/i-actually-recommend-calling-immutable-lighthouse.md`, same filename as
+12.1 — overwritten fresh for this phase, not a continuation). Read this section before touching
+`skills::planner`, `skills::intent`, `skills::capability`, `skills::capabilities`, `skills::engine`
+(the `plan_cache`/`is_cacheable_plan` addition), `world::engine::fuse`, or `commands::skills`.
+
+**Root-cause analysis — four gaps, all confirmed by direct code reading against the actual post-12.1
+code, not assumed:**
+
+1. **The retry loop was mostly wasted latency, a direct, previously-invisible consequence of 12.1's
+   own determinism fix.** `planner::plan`/`intent::analyze_intent` both retried once on *any*
+   validation failure. But `ollama::generate` now runs at `temperature: 0` with a fixed seed
+   (12.1D) — retrying the byte-identical prompt reliably reproduces the byte-identical response.
+   The only case a retry can legitimately differ is a genuine transport-level error from
+   `ollama::generate` itself (network hiccup, Ollama momentarily unreachable); retrying a
+   parsed-but-invalid response gains nothing. This was real, measurable waste (up to 2x the
+   necessary LLM calls on every failure path) that simply couldn't have been noticed before 12.1
+   made sampling deterministic.
+2. **Intent's exhausted-retry degrade violated this phase's own "never guess" rule.** Pre-12.2,
+   exhausting both attempts fell through to `IntentAnalysis::Clear { goal: request.to_string() }` —
+   i.e. "no usable model signal, so guess this request is clear and plan it directly." That is
+   exactly the failure class 12.1 fixed one stage later (at the planner), just recurring one stage
+   earlier, and it directly contradicts Phase 12.2's Rule 3. Confirmed by reading `intent.rs`'s own
+   pre-12.2 doc comment, which stated this explicitly as intentional 12A design — a real, deliberate
+   prior choice that this phase's new rule makes untenable, not a bug introduced elsewhere.
+3. **A genuine, distinct browser-readiness gap survives 12.1E.** `WorldModel::fuse()` waits for
+   pixel-level screen stability, then reads the AX (accessibility) tree exactly once with **no
+   readiness check of its own**. A freshly-focused webview can be pixel-stable while its AX tree is
+   still populating (the address bar element not yet materialized). 12.1E's `wait_for_settle_before`
+   fix doesn't close this: its own AX read result is discarded (`let _ = ctx.world.wait_for_settle()`),
+   and `click_element` performs a separate, equally un-guarded AX read moments later. Confirmed via a
+   dedicated Explore pass tracing `fuse()`'s exact operation order and `read_focused_window_tree_of_
+   frontmost_app`'s single-shot read, not assumed from the symptom alone.
+4. **Capability selection showed the model all 14 capabilities on every single request**, regardless
+   of how narrow the request obviously was ("Open Calculator" saw the identical vocabulary as "Clean
+   Downloads") — a real, avoidable prompt-size/accuracy cost with no filtering mechanism at all.
+
+**Ten changes landed in one pass** (grouped from the plan's 12.2A–J milestone labels into
+implementation units; every milestone is covered):
+
+1. **Retry policy (12.2D).** New `ollama::RequestFailure { Transient, Unparseable }` +
+   `ollama::generate_json<T>` (a shared "call the model, extract typed JSON, and distinguish *why*
+   it failed" helper — `RequestFailure::is_retryable()` is the one shared "worth retrying?"
+   decision, used identically by both `planner::plan` and `intent::analyze_intent`). Both retry
+   loops now `continue` only on `Transient`, `break` immediately on `Unparseable` or a validation
+   rejection — roughly halving worst-case planning latency on the common failure path.
+2. **Honest intent degrade + confidence + ask-once (12.2A/12.2B, part of 12.2J).**
+   `intent::IntentConfidence { High, Medium, Low }`, parsed leniently (`parse_confidence` — an
+   unrecognized/absent value is `None`, never a hard parse failure, so one garbled field can't break
+   the whole response). `IntentAnalysis` gains a third variant, `Unsupported { reason, code }`,
+   reached by: (a) a `clear: true` response self-reporting `low` confidence (the model's own claim of
+   certainty isn't trusted), or (b) exhausting the retry budget with no valid signal at all — both
+   now `code: LowConfidence`, replacing the old guess-to-`Clear` fallback. **Ask exactly once**:
+   `analyze_intent` gained `already_clarified: bool` (extracted as the pure, testable
+   `apply_ask_once_policy`) — a second consecutive `NeedsClarification` finding on an
+   already-clarified request converts to `Unsupported { code: AmbiguousIntent }` instead of looping;
+   `skillStore.ts`'s `answerClarification` calls `plan(true)` to signal this.
+3. **Structured Unsupported reason codes (12.2J).** New `skills::result::UnsupportedReasonCode {
+   NoCapability, AmbiguousIntent, LowConfidence }`, mirroring the established `RiskLevel`/
+   `OutcomeStatus`/`RunMode` "small enum, `snake_case` on the wire, hand-mirrored as a TS
+   string-literal union" convention exactly. `PlanOutcome::Unsupported`/`SkillPlanOutcome::
+   Unsupported` both gained `code`; the planner's own refusal is always `NoCapability` (the other two
+   codes are intent-stage-only, per Change 2).
+4. **Capability categorization & gating (12.2C).** New `capability::CapabilityCategory {
+   Application, UiInteraction, FileOrganization, Browser }` — `CapabilityDescriptor` gained
+   `#[serde(skip)] category` (deliberately never shown to the model — a
+   `category_is_never_serialized_into_the_planner_facing_json` test guards this the same way
+   12.1's `describe_for_planner_never_leaks_skill_names` does for skill names). Static
+   `capabilities::category_for(name)` assigns all 14 registered capabilities. Reuses the *same*
+   intent-analysis LLM call (no extra round-trip): `IntentAnalysis::Clear` gained `categories:
+   Vec<CapabilityCategory>`, self-reported by the model from a fixed enum shown in the prompt, parsed
+   leniently (`parse_capability_category`, unrecognized values silently dropped). New
+   `CapabilityRegistry::describe_for_planner_filtered` **fails open in both directions**: empty
+   `categories` → full vocabulary; a filter matching *zero* capabilities → also falls back to the
+   full vocabulary (Rule 4's correctness guarantee — mis-categorization can only narrow when it's
+   actually safe to, never hide something a request might need).
+5. **Capability list cache (12.2G).** `CapabilityRegistry` gained `sorted_cache:
+   std::sync::OnceLock<Vec<CapabilityDescriptor>>` — confirmed safe with **no invalidation logic**
+   by direct inspection of `lib.rs`'s `.setup()`: `register_all` completes synchronously before
+   Tauri's `invoke_handler` ever dispatches a command, so the registry is provably immutable for the
+   entire time any planning command can run. `describe_for_planner`/`_filtered` both read the cached
+   sorted `Vec` instead of re-collecting/re-sorting the `HashMap` on every call.
+6. **Fast path for bare app-launch (12.2F).** `commands::skills::fast_path_launch` (a pure,
+   directly-tested function) checks the existing, already-tested `planner::bare_launch_app_name`
+   heuristic **before** `intent::analyze_intent` is ever called — a match synthesizes the
+   `launch_app` invocation directly and skips straight to `run_plan`, **zero LLM calls** for "Open
+   Finder"/"Launch Safari"/"Start Calculator." Confirmed safe: this only skips intent analysis and
+   the planner LLM call, never feasibility — the synthesized invocation still flows through
+   `LaunchAppCapability::resolve`'s fresh `platform::resolve_app_path`/already-frontmost check.
+7. **Plan cache, `launch_app`-only (12.2H).** `SkillEngine` gained `plan_cache:
+   Mutex<HashMap<String, Vec<CapabilityInvocation>>>` (128-entry cap, clear-on-overflow — no LRU
+   crate needed for this small a vocabulary) plus `cached_plan`/`cache_plan_if_safe`. The safety
+   boundary is the directly-testable pure function `is_cacheable_plan` (non-empty, every invocation
+   targets `launch_app`) — deliberately narrower than the Fast Path, covering goals that don't match
+   the bare text pattern but still normalize (via intent analysis) to a pure launch. Caching
+   *invocations*, never resolved steps, is what makes this safe regardless of cache age:
+   `LaunchAppCapability::resolve` always re-runs its feasibility/already-frontmost check fresh at
+   resolve time no matter how old the cached plan is.
+8. **Browser AX-readiness (12.2E).** `WorldModel` gained `read_ax_with_readiness_retry` — a bounded
+   retry (`AX_READINESS_ATTEMPTS = 3`, `AX_READINESS_RETRY_DELAY = 150ms`, mirroring
+   `launch_app.rs`'s own `VERIFY_ATTEMPTS`/`VERIFY_RETRY_DELAY` constant-pair convention exactly)
+   around the AX read inside `fuse()`, returning as soon as a non-empty tree is read. **No new
+   timeout** — a small, bounded addition folded into the existing `stable_wait_timeout` budget, fixing
+   the confirmed root cause (pixel-stability and AX-population are different moments in time)
+   directly rather than waiting longer on the side 12.1E already fixed. Benefits every `fuse()`
+   consumer (`click_element`, `observe_ui`, `type_into_field`), not just the browser composite.
+9. **Diagnostics v2 (12.2I).** Extends 12.1H's `tracing::info!` convention — no new mechanism.
+   Confidence, categories, the ask-once decision, fast-path/cache hit-or-miss, and every
+   `Unsupported`'s `code` alongside its `reason` are all now logged at the exact point they're
+   decided.
+10. **Tests + performance measurement.** 36 new Rust tests (1225 → 1261 passing, 0 failed, 1
+    ignored, same known-flaky skip list as 12.1) covering every change above at the pure/
+    deterministic level (the live-Ollama call path itself stays untested, matching the established
+    convention). **A real, honest correction made mid-verification**: an early version of the
+    cache-timing measurement test asserted a specific speedup multiplier and *failed* once under
+    full-suite parallel test contention (confirmed via the actual failure output, not
+    guessed) — the assertion's premise was wrong (`describe_for_planner`'s wall-clock cost is
+    dominated by `serde_json` serialization that runs on every call regardless of cache state, not
+    by the sort the cache actually saves). Fixed by measuring `sorted_descriptors` directly (the
+    actual cached operation) with no hard threshold, only printed numbers — see the measurements
+    below. Frontend: 43 passing, unchanged (see the disclosed deviation below).
+
+**Performance — grounded in what's actually measurable here (Ollama unreachable in this sandbox, no
+benchmark harness in this repo, confirmed by exploration before promising any specific methodology):**
+- **Non-LLM overhead, measured directly** (`cargo test --lib -- measures_ --nocapture`, this
+  session's real numbers, 100-capability registry): `sorted_descriptors` (the operation 12.2G
+  caches) — cold call (collect + clone + sort) **500.875µs**; 1000 cached (`OnceLock` read) calls
+  totaled **12.375µs** (**~12ns/call**, roughly a 40,000x per-call reduction). Category filtering
+  (`describe_for_planner_filtered`) averaged **~38.8µs/call** over the same 100-capability set.
+- **The real performance story is structural (LLM calls eliminated), not a measured millisecond
+  comparison**, since no live model is reachable this session: the Fast Path (Change 6) removes 2
+  LLM calls entirely for bare app-launch requests; the retry-policy fix (Change 1) removes up to 1
+  wasted call per failed attempt in both intent and planning; the Plan Cache (Change 7) removes 1
+  planner LLM call per repeat launch-shaped request. Each is a call eliminated, not merely sped up —
+  the only latency claim honestly obtainable without a reachable model.
+
+**Files modified:** `src-tauri/src/ollama/mod.rs`, `src-tauri/src/skills/result.rs`,
+`src-tauri/src/skills/intent.rs`, `src-tauri/src/skills/planner.rs`,
+`src-tauri/src/skills/capability.rs`, `src-tauri/src/skills/capabilities.rs`,
+`src-tauri/src/skills/engine.rs`, `src-tauri/src/world/engine.rs`,
+`src-tauri/src/commands/skills.rs`, `src/lib/ipc.ts`, `src/state/skillStore.ts`,
+`src/views/SkillsView.tsx`.
+
+**Verified this session:** `cargo test --lib` (standard known-flaky skip list, unchanged from
+12.1/§6): **1261 passing**, 0 failed, 1 ignored — up from 1225 at the end of 12.1 (36 new tests, all
+independently reconfirmed). `cargo build --lib` clean — 53 warnings, identical count and files to
+12.1's own confirmed-pre-existing baseline (`platform/macos.rs` cocoa-deprecation noise, `overlay/*`,
+`openai_realtime/*` — none in any file this session touched). Frontend: `npx tsc --noEmit` clean,
+`npm test` **43 passing** (unchanged), `npm run build` clean (598ms, no new warnings).
+
+**A deliberate, disclosed deviation from the plan, same class as 12.1's own:** the plan mentioned
+`skillStore.test.ts` gaining coverage for the new `unsupportedCode` field. On implementation,
+confirmed (again) that no test in this repo exercises `plan()`'s full async/IPC-driven branches at
+all — not even the sibling `unsupportedReason` field this mirrors exactly, set in the same branch.
+Inventing new `invoke`-mocking infrastructure for one parallel field alongside an already-untested
+one would be new machinery for a change with no independent logic of its own. Verified instead via
+`tsc --noEmit` (the type flows correctly end-to-end) and direct code reading.
+
+**Not verified this session, and cannot be by the agent — the real-device pass, same class of gap
+every prior phase has carried:** Ollama is unreachable in this sandboxed environment (confirmed
+again). The manual checklist below needs a human with a live `phi3:mini` and a real macOS GUI
+session:
+- `Open Finder` / `Open Calculator` — should feel near-instant (Fast Path, zero LLM calls; confirm
+  this is actually perceptible, not just structurally true).
+- `Clean Downloads` — must ask a clarifying question (or, if the model still can't after one round,
+  refuse with `ambiguous_intent`), never build a workflow, never launch an unrelated app.
+- `Create Folder LunaTest` / `Delete Folder` — immediate `Unsupported` (`code: no_capability`), no
+  retry delay perceptible.
+- `Search Google for Rust ownership` — browser address bar resolves reliably; specifically confirm
+  the AX-readiness fix (Change 8) actually eliminates the "app no longer frontmost"/stability
+  failures a fresh browser focus previously produced.
+- Same prompt run 10× — identical plan, and now noticeably *faster and more consistent* latency,
+  not just identical output (12.1 already proved output-determinism; this phase's new claim is
+  latency).
+- Answer a clarification whose follow-up is *still* ambiguous — confirm it terminates as
+  `Unsupported` (`code: ambiguous_intent`) rather than asking a second time.
+- A request phrased so it doesn't match the bare "open X" pattern but clearly means launching an app
+  (e.g. "I need to check Safari") — confirm the Plan Cache actually produces a fast repeat on the
+  *second* identical request (should visibly skip the planner LLM call on repeat, per the diagnostics
+  logging).
+
+**Known limitations, disclosed up front, not discovered later:**
+1. Confidence/category self-reporting adds two more fields to a small model's (`phi3:mini`) JSON
+   contract. Both are lenient and fail open by design (an unrecognized/absent value never blocks the
+   rest of the response, missing categories fall back to the full vocabulary), so reliability is
+   bounded, but real accuracy on novel phrasing can only be judged by the real-device pass above —
+   same caveat class as everything in this pipeline since Phase 12 began.
+2. No live end-to-end latency numbers are obtainable this session — the performance claim is
+   structural (calls eliminated) plus directly-measured non-LLM overhead, not a measured wall-clock
+   before/after. The real-device pass is where "feels near-instant" gets its first real check.
+3. Real create/delete/rename file operations remain unimplemented by design (Phase 13, unchanged
+   from 12.1).
+
+**Next action for whoever resumes this:** the real-device pass above is the single highest-value
+next step — nothing in this session (or 12.1's) has been exercised against a live Ollama call or a
+real GUI session yet. This session's work remains uncommitted, same as every phase before it (§1
+below, further down this file).
+
+---
+
+**Written:** 2026-07-17, prior session — **Phase 12.1 (Planner Stabilization & Capability
+Reliability) is complete — strictly corrective, no new capabilities or features.** The user supplied
+a detailed spec after real-device testing surfaced the planner substituting an unrelated application
+for requests no capability actually covers: `Clean my Downloads` → opened System Settings,
+`Delete LunaTest` → opened Safari, `Create folder LunaTest` → no valid plan at all. Root-caused via two
+parallel Explore agents plus direct code reading, then fixed under an approved plan
+(`/Users/athar/.claude/plans/i-actually-recommend-calling-immutable-lighthouse.md`). Read this section
+before touching `skills::planner`, `skills::intent`, `skills::capability::describe_for_planner`,
+`skills::composite::search_in_browser`, or `ollama::generate`.
+
+**Root cause, confirmed by direct code reading, not assumed:** intent classification and capability
+selection have always been 100% delegated to the local Ollama model (`phi3:mini`) — there is no
+Rust-side scoring/ranking anywhere in this codebase to tune. Three concrete defects in that
+model-driven path explain every reported regression:
+1. **No sampling controls.** `ollama::generate` (`ollama/mod.rs`) sent only `{model, prompt,
+   stream:false}` — no `options` block at all — so Ollama ran at its own default temperature
+   (~0.8). Identical requests could yield different plans run-to-run.
+2. **Randomized capability ordering.** `CapabilityRegistry::describe_for_planner`
+   (`skills/capability.rs`) iterated a `HashMap`, whose order is randomized per process launch — the
+   same request was shown the capability vocabulary in a different order on every app restart, which
+   alone changes a small model's output.
+3. **No honest "I can't do that" channel.** There is no `create_folder`/`delete` capability at all.
+   When the model couldn't find a real match it either hallucinated a capability name (rejected by
+   `validate_plan`, hard-failing after one retry with an opaque "could not produce a valid plan" —
+   the Create-Folder bug) or landed on a real-but-wrong one like `launch_app`→Safari/System Settings,
+   which passed validation and executed (the Delete/Clean-Downloads bugs).
+
+A fourth, independent defect explained a separate browser-reliability complaint: `search_in_browser`'s
+first `click_element` step (`skills/composite/search_in_browser.rs`) had `wait_for_settle_before:
+false`, so it tried to resolve the address/search bar before a freshly-focused browser window had
+stabilized, producing "app no longer frontmost"/"screen never stabilized" failures.
+
+**Fix — five changes, all landed in one pass, confirmed against the user's own two explicit scope
+decisions (asked via `AskUserQuestion` before writing the plan): no new capabilities (Create/Delete/
+Rename get a graceful refusal, not a real implementation — deferred to Phase 13), and deterministic
+sampling applied globally to every `generate()` caller, not just the planner/intent path:**
+
+1. **Determinism.** `ollama::generate` (`ollama/mod.rs`) now sends `options: {temperature: 0, seed:
+   DETERMINISTIC_SEED, top_p: 1.0}` on every call — planner, intent, goal_verification,
+   `workmode::{classify,plan}`, and map-reduce summarization all inherit this via the one shared
+   function. Body construction was extracted into a pure `build_generate_body(model, prompt)` so it's
+   unit-testable without a network call. `CapabilityRegistry::describe_for_planner`
+   (`skills/capability.rs`) now `sort_by_key(|d| d.name)`s its descriptors before emitting them, so the
+   vocabulary shown to the model is stable across process restarts, not just within one run.
+2. **Graceful refusal — the core structural fix (`skills/planner.rs`).** New `pub enum PlanOutcome {
+   Steps(Vec<CapabilityInvocation>), Unsupported { reason: String } }`; `plan()`'s return type changed
+   from `Result<Vec<CapabilityInvocation>, SkillError>` to `Result<PlanOutcome, SkillError>`. `LlmPlan`
+   gained `#[serde(default)] unsupported: bool` / `#[serde(default)] reason: Option<String>`.
+   `build_prompt` now explicitly instructs the model: if none of the listed capabilities can
+   accomplish the request, reply `{"unsupported": true, "reason": "..."}` instead of substituting an
+   unrelated capability (e.g. opening an application for a request about files it can't act on).
+   `validate_plan`'s signature changed to `Result<PlanOutcome, String>` (the `String` is a rejection
+   reason, used both for the retry loop and for the new diagnostics logging) — it accepts a
+   well-formed `unsupported` declaration immediately as a legitimate outcome (never retried past, same
+   as a valid steps plan), and rejects an `unsupported: true` with a missing/empty reason as malformed,
+   same discipline as every other invalid shape. This is a planner **control-flow outcome**, not a new
+   capability — Rule 2 of the user's spec ("do NOT invent new planner capabilities") holds.
+   - `commands/skills.rs::skill_plan`: new `SkillPlanOutcome::Unsupported { reason }` variant, mirrors
+     the existing `NeedsClarification` branch exactly — no run is ever journaled on this branch either.
+   - `skills/engine.rs::replan` (the other `planner::plan` call site, 11H's Adaptive Replanning): an
+     `Unsupported` outcome during a replan now fails cleanly with a descriptive `ExecutionFailed`
+     rather than being a type error to route around.
+   - Frontend, mirroring the existing `clarificationQuestion`/`ClarificationPanel` pattern exactly:
+     `src/lib/ipc.ts`'s `SkillPlanOutcome` union gained `{kind: "unsupported"; reason: string}`;
+     `skillStore.ts` gained an `unsupportedReason` field (reset alongside `clarificationQuestion`
+     everywhere that field is reset); `SkillsView.tsx` gained an `UnsupportedPanel` (styled like
+     `ClarificationPanel` but with no input — there's nothing to answer, just a plain refusal message).
+3. **Browser reliability (`skills/composite/search_in_browser.rs`).** First step's
+   `wait_for_settle_before` flipped `false` → `true` — root-cause fix using the flag's own documented
+   purpose, no timeout inflation, no change to the existing `assert_current`→`RetryOnce` recovery path
+   that already covers mid-step focus loss.
+4. **Diagnostics (`skills/planner.rs`, `skills/intent.rs`, `commands/skills.rs`).** `tracing::info!`
+   added at every intent/planner decision point: per-attempt parse/validate outcome, the specific
+   rejection reason now surfaced by `validate_plan` (unknown capability / schema failure / empty /
+   malformed-unsupported), the chosen capability names on success, the `unsupported` reason when
+   declared, whether the `bare_launch_app_name` fallback fired, and the intent decision (clear /
+   needs-clarification / degraded-after-retries). `skill_plan` logs the resulting outcome kind
+   alongside its existing `intent_ms`/`plan_ms` timing.
+5. **Regression tests, 13 new, all passing** (following the established convention that the live-Ollama
+   call path itself is never unit-tested — only its pure/deterministic constituents are): 4 for
+   `build_generate_body` (temperature, seed, call-to-call identity, model/prompt/stream still carried),
+   1 for `describe_for_planner`'s name-sorted output regardless of registration order, 2 for
+   `search_in_browser`'s settle-wait flag, 6 for the `unsupported` branch (`validate_plan` accepts a
+   well-formed declaration / rejects missing or empty reason / still validates a normal plan when
+   `unsupported` is absent-and-false, `extract_json` parses the new shape, `build_prompt` contains the
+   anti-substitution instruction). The pre-existing `validate_plan_*` tests were updated in place for
+   the `Result<PlanOutcome, String>` signature change (`.is_none()`→`.is_err()`, `.is_some()`→`.is_ok()`,
+   destructuring `PlanOutcome::Steps`) — no coverage lost, same assertions, new return shape.
+
+**Files touched:** `src-tauri/src/ollama/mod.rs`, `src-tauri/src/skills/capability.rs`,
+`src-tauri/src/skills/planner.rs`, `src-tauri/src/skills/intent.rs`, `src-tauri/src/skills/engine.rs`,
+`src-tauri/src/skills/composite/search_in_browser.rs`, `src-tauri/src/commands/skills.rs`,
+`src/lib/ipc.ts`, `src/state/skillStore.ts`, `src/views/SkillsView.tsx`.
+
+**Verified this session:** `cargo test --lib` (with the standard known-flaky skip list — `race2`/
+`race4`/both `real_*_verification` tests, unchanged from §6 below): **1225 passing**, 0 failed, 1
+ignored — up from the prior session's 1219 baseline (net +6 after accounting for the pre-existing
+`validate_plan_*` tests being edited in place rather than added fresh; all 13 new tests independently
+re-run by name and confirmed passing). `cargo build --lib` clean — 53 warnings, all confirmed
+pre-existing and in files this session never touched (`platform/macos.rs` cocoa-deprecation noise,
+`overlay/*` unused-variant/unnecessary-unsafe warnings, `openai_realtime/*` unused-mut — the same
+families noted clean in every prior session). Frontend: `npx tsc --noEmit` clean, `npm test` **43
+passing** (unchanged — no new frontend unit test was added; see next paragraph for why), `npm run
+build` clean (554ms, no new warnings).
+
+**A deliberate, disclosed deviation from the approved plan:** the plan promised a `skillStore.test.ts`
+test for the new `unsupported` outcome branch. On implementation, direct inspection showed **no
+existing test ever exercises the `plan()` store action's async/IPC-driven branches at all** — not even
+the `needs_clarification` branch this new code mirrors line-for-line; `skillStore.test.ts` only tests
+pure extracted helpers (`reduceSkillStepEvent`, `reduceSkillProgressEvent`, `buildClarifiedRequest`),
+with no `skillPlan`/`invoke` mocking scaffolding anywhere in the repo. Inventing new mocking
+infrastructure to test one trivial 3-line branch (that mirrors an already-untested sibling branch
+exactly) would have been new machinery for its own sake, contradicting the phase's own "don't invent
+what isn't needed" spirit. Verified instead via `tsc --noEmit` (the discriminated union usage
+typechecks) and direct code reading. Flagged here rather than silently dropped.
+
+**Not verified this session, and cannot be by the agent — the real-device pass, same class of gap
+every prior phase has carried:** Ollama is not reachable in this sandboxed environment (confirmed
+again). Every scenario in the plan's manual checklist needs a human with a live `phi3:mini` and a real
+macOS GUI session:
+- App launch (Finder/Safari/Notes/Calculator) still single-step and fast.
+- **The actual point of this phase**: Create Folder / Delete Folder / Rename Folder now produce a
+  clean "Luna can't do that yet" message and **never** launch an unrelated app.
+- Clean Downloads / Organize Desktop / Sort Documents still route to `organize_folder` or a
+  clarifying question, never an unrelated app.
+- Browser search (Google/GitHub/YouTube) resolves the address bar reliably post-settle.
+- Determinism: the same request run 10× produces an identical plan every time.
+- Recovery: interrupting/switching/closing the browser mid-search still recovers cleanly.
+
+**Known limitations, disclosed in the plan and unchanged by implementation:**
+1. With a small model, the refusal channel is best-effort — temperature 0 + sorted vocabulary + the
+   anti-substitution prompt make wrong-app-substitution far less likely and, for the first time,
+   perfectly reproducible run-to-run, but the model still ultimately makes the call. The structural
+   guarantee this session adds is that a *correct* refusal now has a clean, honest home instead of
+   nowhere to go; `phi3:mini`'s actual classification accuracy on novel phrasings can't be unit-proven
+   and is exactly what the real-device pass above needs to validate.
+2. Real create/delete/rename file operations remain unimplemented by design — Phase 13's job, not this
+   one's.
+
+**Next action for whoever resumes this:** the real-device pass above is the single highest-value next
+step — nothing in this session has been exercised against a live Ollama call or a real GUI session.
+This session's work remains uncommitted, same as every phase before it (§1 below).
+
+---
+
+**Written:** 2026-07-16, prior session — **App-launch reliability fix (post-Phase-12, not itself a
+numbered phase milestone).** The user manually tested "Computer tasks" against real apps and found
+Calculator opened (slowly, over-planned) but Finder and Safari both failed outright. Root-caused via
+three parallel Explore agents plus direct code reading, then fixed under an approved plan
+(`/Users/athar/.claude/plans/nifty-bubbling-donut.md`). Read this section before touching
+`launch_app`/`focus_window`, `skills::capabilities::LaunchAppCapability`, or `skills::planner`.
+
+**Root cause, confirmed by direct code reading, not assumed:** Luna launched apps by *filesystem path*,
+and that path was invented by the small local Ollama planner — there was no name→path resolver
+anywhere in the codebase. `launch_app`/`focus_window` took a literal `app_path: String` handed straight
+to `tauri_plugin_opener::open_path`; the only guardrail was `Path::exists()` in
+`capabilities::launch_app_decision`, which just turned a wrong guess into a hard `PreconditionFailed`.
+Calculator worked because it genuinely lives at `/System/Applications/Calculator.app` — exactly the one
+folder the model defaulted to guessing. Finder (`/System/Library/CoreServices/Finder.app`) and Safari
+(on this machine, actually mounted under
+`/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app`, not even the "expected"
+`/Applications/Safari.app`) live anywhere else, so every guess for them was wrong. Secondary symptoms
+were downstream of the same design: the planner over-plans (no shortest-plan instruction, no step cap)
+and hard-fails with no fallback (`planner::plan`'s `ExecutionFailed` after one retry, unlike
+`intent::analyze_intent`'s graceful degrade); `verify()` was slow because it called a full
+`world.snapshot()` (up to 8s stable-wait + a real vision call) up to 3× just to check which app is
+frontmost.
+
+**Fix — full hardening, all four changes landed in one pass:**
+
+1. **Name-based resolution (the core fix).** `platform::macos::resolve_app_path(name: &str) ->
+   Option<String>` — a new NSWorkspace/LaunchServices call (`fullPathForApplication:`, reusing the
+   existing `nsstring_to_string`/`autoreleasepool`/`msg_send!` FFI pattern already in that file) that
+   finds an app's real path regardless of which folder it lives in. Also added
+   `platform::macos::frontmost_app_name()` (a cheap NSWorkspace-only frontmost query, no AX/vision) for
+   change 3. Both exported from `platform::mod` with `windows.rs` stubs returning `None` (matches this
+   module's existing per-platform stub convention). `launch_app`/`focus_window` now take `app_name`
+   (e.g. `"Safari"`) instead of `app_path`, with `#[serde(alias = "app_path")]` kept for back-compat
+   with any in-flight plan. `capabilities::launch_app_decision`'s feasibility check now calls the
+   resolver instead of `Path::exists()` — its pure-core/injected-dependency shape (already resolved
+   path + snapshot passed in, not fetched inside) was kept, just re-parameterized.
+2. **Planner tightened** (`skills/planner.rs::build_prompt`): explicit "produce the SHORTEST plan...
+   exactly ONE `launch_app` step and nothing else" instruction, directly countering the world-digest
+   injection's nudge toward `observe_ui`/`click_element`. Also added a narrow, regex-free graceful
+   fallback (`bare_launch_app_name`, mirroring `intent::analyze_intent`'s own never-hard-fail
+   discipline): if both model attempts fail validation *and* the raw request is literally
+   "open/launch/start &lt;app&gt;", `plan()` now returns a single `launch_app` invocation instead of
+   surfacing `"planner could not produce a valid plan after retrying once"`. Everything else still
+   hard-fails exactly as before — this is deliberately narrow, not a general NLU pass.
+3. **Fast verify.** `launch_app`/`focus_window`'s `verify()` now poll `platform::frontmost_app_name()`
+   instead of a full `ctx.world.snapshot()` — same 3-attempt/400ms-retry loop, but no vision call or
+   8s stable-wait on the launch hot path, since a plain "did the app come to front" check never needed
+   on-screen understanding.
+4. **Per-stage timing.** `tracing::info!` timing added around `intent`/`plan` (`commands/skills.rs`),
+   capability `resolve` and `goal_verification` (`skills/engine.rs`), and launch/verify themselves
+   (`launch_app.rs`/`focus_window.rs`) — previously the only timing anywhere was one run-total log in
+   `orchestrator.rs`; latency was unmeasurable per-stage before this.
+
+**Files touched:** `src-tauri/src/platform/{macos,mod,windows}.rs`,
+`src-tauri/src/skills/primitive/{launch_app,focus_window}.rs`, `src-tauri/src/skills/capabilities.rs`,
+`src-tauri/src/skills/planner.rs`, `src-tauri/src/skills/engine.rs`, `src-tauri/src/commands/skills.rs`.
+**Not touched, deliberately:** the pre-existing uncommitted "verification-fixes" pass already in the
+working tree when this session started (`skills/result.rs`'s adjacently-tagged `SkillError` serde fix,
+`launch_app`/`focus_window`'s `permission_scope` fix, `src/lib/skillErrors.ts` + its test, `src/lib/
+ipc.ts`/`src/views/SkillsView.tsx` frontend error-presentation changes) — unrelated, coherent, already
+correct; confirmed its tests still pass after this session's changes.
+
+**Verified this session:** `cargo test --lib`: **1219 passing** (up from the Phase-12-end baseline
+below), 0 failures, 1 ignored (pre-existing, unrelated) — includes a native-verification test
+(`platform::macos::tests::native_verification_resolve_app_path_finds_apps_in_different_locations`,
+unconditional, no AX-trust gate needed since `resolve_app_path` is a plain NSWorkspace/LaunchServices
+query) that ran for real on this machine and printed the actual resolved paths for Finder/Safari/
+Calculator/System Settings, confirming all four resolve to genuinely different, correct, existing
+locations — proof the fix works, not just that it compiles. `cargo build --lib` clean (only
+pre-existing, unrelated warnings — confirmed by inspecting each one touching a changed file, all are
+the file's existing `cocoa`-deprecation/`cargo-clippy`-cfg noise, none new). Frontend: `npm test`
+(full suite) **43 passing across 6 files**, including the pre-existing `skillErrors` suite untouched
+by this session's changes.
+
+**Not verified this session, and cannot be by the agent:** a real end-to-end run through the actual
+Tauri GUI issuing "Open Finder"/"Open Safari" and confirming a single-step plan, a fast launch, and
+correct verification — same class of human-only gap every prior phase has carried (Ollama isn't
+reachable in this sandboxed environment; confirmed again this session).
+
+**Next action for whoever resumes this:** functionally complete as scoped. If picking this up again:
+1. The real-device pass above is the highest-value next step — nothing in this fix has been exercised
+   against a live Ollama planner call yet, only unit tests and the native LaunchServices verification.
+2. Consider whether `bare_launch_app_name`'s three-verb heuristic (`open`/`launch`/`start`) is worth
+   widening later if real usage shows other common phrasings ("switch to Safari", "bring up Finder")
+   hitting the hard-fail path instead of the fallback — deliberately left narrow this session rather
+   than guessed at without real usage data.
+3. This session's work remains uncommitted, same as every phase before it (§1 below).
+
+---
+
+**Written:** 2026-07-16, earlier session — **Phase 12 (Intelligent Planning & Decision Engine) is complete —
 all nine milestones (12A–12I) landed**, at the user's explicit direction to proceed through the whole
 phase in one session rather than the usual per-milestone go-ahead. Six of nine milestones (12B/12C/12D/
 12E/12F/12H) landed in scope *reduced or corrected* from their own original design-doc plans, discovered

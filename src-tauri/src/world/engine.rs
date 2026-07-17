@@ -18,6 +18,17 @@ use super::WorldError;
 /// `live_share::runtime::LazyCapability`'s own `CAPABILITY_CHECK_TIMEOUT`.
 const CAPABILITY_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Phase 12.2E — bounded AX-readiness retry, mirroring `launch_app.rs`'s/`focus_window.rs`'s own
+/// `VERIFY_ATTEMPTS`/`VERIFY_RETRY_DELAY` constant-pair convention exactly. Root cause, confirmed by
+/// direct code reading: pixel-level screen stability (`wait_for_fresh_stable_state`) and AX-tree
+/// population are two different moments in time for a freshly-focused webview — nothing previously
+/// reconciled them, so `fuse()` could read a still-populating (empty) AX tree once and treat it as
+/// authoritative. This adds a small, bounded number of extra reads, not a new timeout: the total
+/// added wait (`(AX_READINESS_ATTEMPTS - 1) * AX_READINESS_RETRY_DELAY`) is a fixed, small constant
+/// folded into the existing `stable_wait_timeout` budget, never a new configurable duration.
+const AX_READINESS_ATTEMPTS: u32 = 3;
+const AX_READINESS_RETRY_DELAY: Duration = Duration::from_millis(150);
+
 /// Reads one fresh accessibility snapshot — window identity plus its flattened tree — on demand.
 /// Deliberately distinct from `live_share::AxSnapshotProvider` (which discards window identity,
 /// since none of that trait's own consumers need it — `NativeAxSnapshotProvider::read_snapshot`
@@ -222,6 +233,38 @@ impl WorldModel {
         self.screen_state.latest_stable_state().map(|s| s.capture_generation).unwrap_or(0)
     }
 
+    /// Phase 12.2E — reads the AX tree with a small, bounded readiness retry: a trivially empty
+    /// tree (no nodes at all) on a freshly-focused window can mean the AX tree simply hasn't
+    /// finished populating yet, even though the *pixels* are already stable (`fuse()` calls this
+    /// only after `wait_for_fresh_stable_state` has already succeeded). Returns as soon as a
+    /// non-empty tree is read; if every attempt comes back empty, returns the last (empty) result
+    /// anyway — today's exact pre-12.2 behavior for a window that genuinely has no AX content,
+    /// preserved rather than treated as an error.
+    async fn read_ax_with_readiness_retry(&self) -> Result<(GuidableWindow, Vec<UiNode>), WorldError> {
+        let mut last = None;
+        for attempt in 0..AX_READINESS_ATTEMPTS {
+            let ax_source = self.ax_source.clone();
+            let result = tokio::task::spawn_blocking(move || ax_source.read_snapshot())
+                .await
+                .map_err(|e| WorldError::AxSnapshot(format!("AX snapshot task panicked: {e}")))?
+                .map_err(WorldError::AxSnapshot)?;
+            if !result.1.is_empty() {
+                if attempt > 0 {
+                    tracing::debug!(attempt, "world model: AX tree populated after readiness retry");
+                }
+                return Ok(result);
+            }
+            last = Some(result);
+            if attempt + 1 < AX_READINESS_ATTEMPTS {
+                tokio::time::sleep(AX_READINESS_RETRY_DELAY).await;
+            }
+        }
+        // `last` is always `Some` here (the loop runs at least once and always assigns it before
+        // falling through) — `AX_READINESS_ATTEMPTS` is a `const` > 0, never a caller-controlled
+        // value that could be zero.
+        Ok(last.expect("AX_READINESS_ATTEMPTS is always > 0"))
+    }
+
     fn is_fresh(&self, state: &StableScreenState) -> bool {
         state.last_confirmed_at.elapsed() <= self.config.maximum_stable_state_age
     }
@@ -340,11 +383,7 @@ impl WorldModel {
 
         self.check_no_drift(currency)?;
 
-        let ax_source = self.ax_source.clone();
-        let (window, ax_nodes) = tokio::task::spawn_blocking(move || ax_source.read_snapshot())
-            .await
-            .map_err(|e| WorldError::AxSnapshot(format!("AX snapshot task panicked: {e}")))?
-            .map_err(WorldError::AxSnapshot)?;
+        let (window, ax_nodes) = self.read_ax_with_readiness_retry().await?;
 
         self.check_no_drift(currency)?;
 
@@ -512,6 +551,40 @@ mod tests {
             }
             Ok((fake_window(), self.nodes.clone()))
         }
+    }
+
+    /// Phase 12.2E fixture — returns an empty AX tree for its first `empty_calls` reads, then a
+    /// populated one thereafter, so `read_ax_with_readiness_retry`'s bounded-retry behavior can be
+    /// tested deterministically without a real, timing-dependent webview.
+    struct EmptyThenPopulatedAxSource {
+        empty_calls: u64,
+        call_count: StdAtomicU64,
+        populated_nodes: Vec<UiNode>,
+    }
+
+    impl EmptyThenPopulatedAxSource {
+        fn new(empty_calls: u64, populated_nodes: Vec<UiNode>) -> Self {
+            Self { empty_calls, call_count: StdAtomicU64::new(0), populated_nodes }
+        }
+        fn call_count(&self) -> u64 {
+            self.call_count.load(Ordering::SeqCst)
+        }
+    }
+
+    impl WorldAxSource for EmptyThenPopulatedAxSource {
+        fn read_snapshot(&self) -> Result<(GuidableWindow, Vec<UiNode>), String> {
+            let call = self.call_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if call <= self.empty_calls {
+                Ok((fake_window(), vec![]))
+            } else {
+                Ok((fake_window(), self.populated_nodes.clone()))
+            }
+        }
+    }
+
+    fn world_with_ax_source(ax_source: Arc<dyn WorldAxSource>) -> WorldModel {
+        let vision = Arc::new(VisionPipeline::new(Arc::new(FakeVisionProvider::new(FakeOutcome::Fail)), VisionImageConfig::default()));
+        WorldModel::new(quick_config(), vision, Arc::new(ScreenStateDetector::new()), ax_source, TargetResolver::new(Default::default()))
     }
 
     fn make_world(screen_state: Arc<ScreenStateDetector>, vision_outcome: FakeOutcome, ax_nodes: Vec<UiNode>, config: WorldModelConfig) -> (WorldModel, Arc<FakeVisionProvider>, Arc<FakeAxSnapshotProvider>) {
@@ -720,6 +793,41 @@ mod tests {
         let ax: Arc<dyn WorldAxSource> = Arc::new(FakeAxSnapshotProvider::failing());
         let world = WorldModel::new(quick_config(), vision, detector, ax, TargetResolver::new(Default::default()));
         assert!(!world.ax_present().await);
+    }
+
+    // ==== read_ax_with_readiness_retry (Phase 12.2E) ====
+
+    #[tokio::test]
+    async fn read_ax_with_readiness_retry_succeeds_once_the_tree_populates_within_the_budget() {
+        // Empty on the first 2 calls, populated on the 3rd — exactly within `AX_READINESS_ATTEMPTS`
+        // (3), proving the retry itself (not just luck on the first read) is what finds it.
+        let source = Arc::new(EmptyThenPopulatedAxSource::new(2, developer_mode_nodes()));
+        let world = world_with_ax_source(source.clone());
+        let (_window, nodes) = world.read_ax_with_readiness_retry().await.unwrap();
+        assert!(!nodes.is_empty(), "expected the populated tree once it finally arrived");
+        assert_eq!(source.call_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn read_ax_with_readiness_retry_still_returns_when_the_tree_stays_empty_for_the_whole_budget() {
+        // A window that genuinely has no AX content must not be treated as an error — today's
+        // exact pre-12.2 behavior for that case, preserved: still returns `Ok` with empty nodes,
+        // just after exhausting the bounded retry budget rather than on the very first read.
+        let source = Arc::new(EmptyThenPopulatedAxSource::new(100, developer_mode_nodes()));
+        let world = world_with_ax_source(source.clone());
+        let (_window, nodes) = world.read_ax_with_readiness_retry().await.unwrap();
+        assert!(nodes.is_empty());
+        assert_eq!(source.call_count(), 3, "must stop after AX_READINESS_ATTEMPTS, not retry forever");
+    }
+
+    #[tokio::test]
+    async fn read_ax_with_readiness_retry_succeeds_immediately_when_the_tree_is_already_populated() {
+        // The common case: no readiness gap at all — must not add latency by retrying anyway.
+        let source = Arc::new(EmptyThenPopulatedAxSource::new(0, developer_mode_nodes()));
+        let world = world_with_ax_source(source.clone());
+        let (_window, nodes) = world.read_ax_with_readiness_retry().await.unwrap();
+        assert!(!nodes.is_empty());
+        assert_eq!(source.call_count(), 1);
     }
 
     #[tokio::test]

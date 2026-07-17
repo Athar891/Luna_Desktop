@@ -77,12 +77,45 @@ impl VerificationResult {
     }
 }
 
+/// Machine-readable reason a planner-stage refusal happened (Phase 12.2J) — replaces a free-text-only
+/// `Unsupported { reason }` with something the frontend can branch on, mirroring the established
+/// `RiskLevel`/`OutcomeStatus`/`RunMode` "small unit enum, `snake_case` on the wire, hand-mirrored as a
+/// TS string-literal union" convention exactly. Shared across both refusal-producing stages:
+/// `skills::intent::IntentAnalysis::Unsupported` (which can produce `AmbiguousIntent`/`LowConfidence`)
+/// and `skills::planner::PlanOutcome::Unsupported` (which always produces `NoCapability` — the planner
+/// only ever refuses because nothing in its closed vocabulary fits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsupportedReasonCode {
+    /// The planner searched its closed capability vocabulary and found nothing that fits.
+    NoCapability,
+    /// Intent analysis asked one clarifying question, the (clarified) follow-up request is still
+    /// ambiguous, and Luna does not ask a second time (12.2B: "ask exactly ONE clarification").
+    AmbiguousIntent,
+    /// Intent analysis either self-reported low confidence in an otherwise "clear" answer, or
+    /// exhausted its retry budget with no valid signal at all — either way, Luna does not guess.
+    LowConfidence,
+}
+
 /// Classified failure vocabulary, modeled on `commands::live_share_session::LiveShareStepErrorKind`
 /// and `target_resolver::TargetResolverError`. Only variants with a real call site exist — see
 /// `docs/skill-engine.md` §3.3 for why `TargetNotFound`/`TargetAmbiguous` mirror
 /// `TargetResolverError::{NoMatch, Ambiguous}` field-for-field.
+///
+/// **Verification-fixes note:** adjacently tagged (`tag = "kind", content = "data"`), not
+/// internally tagged (`tag = "kind"` alone) — serde's internally-tagged representation cannot
+/// serialize a newtype variant wrapping a bare scalar (`PermissionDenied(String)`,
+/// `ValidationFailed(String)`, and six other variants here are exactly that shape), because there
+/// is no map for the `"kind"` key to merge into; it fails at runtime with "cannot serialize tagged
+/// newtype variant ... containing a string." This was a real, live bug: `StepResult.error:
+/// Option<SkillError>` (`skills/engine.rs`) crosses the Tauri IPC boundary nested inside a
+/// *successful* `Ok(RunSummary)` response (`skill_run_plan`/`skill_get_run`/`skill_resume`,
+/// `commands/skills.rs`) — the outer `Result<T, String>` mapping those commands already do doesn't
+/// help, since the failure is inside the `Ok` payload, not the `Err` path. Adjacently-tagged
+/// handles every variant shape (unit, newtype-of-scalar, struct-like) uniformly, so this class of
+/// failure can't recur regardless of what future variants get added.
 #[derive(Debug, Clone, thiserror::Error, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum SkillError {
     #[error("permission not granted: {0}")]
     PermissionDenied(String),
@@ -276,5 +309,74 @@ mod tests {
     fn from_journaled_falls_back_to_execution_failed_for_plain_text() {
         let restored = SkillError::from_journaled("user chose to fail the run");
         assert!(matches!(restored, SkillError::ExecutionFailed(msg) if msg == "user chose to fail the run"));
+    }
+
+    // ==== verification-fixes regression: newtype-scalar variants must actually serialize ====
+
+    #[test]
+    fn permission_denied_serializes_without_error() {
+        // The real bug: internally-tagged (`#[serde(tag = "kind")]` alone) cannot serialize a
+        // newtype variant wrapping a bare scalar — this used to panic/error at runtime with
+        // "cannot serialize tagged newtype variant SkillError::PermissionDenied containing a
+        // string" the moment a `StepResult.error` holding this variant crossed the Tauri IPC
+        // boundary. `from_journaled_round_trips_a_classified_variant` above only ever exercised a
+        // struct-like variant (`TargetAmbiguous`), which serializes fine under either
+        // representation and would never have caught this.
+        let err = SkillError::PermissionDenied("computer_control/Calculator".into());
+        let json = serde_json::to_string(&err).expect("PermissionDenied must serialize");
+        assert!(json.contains("permission_denied"));
+        assert!(json.contains("computer_control/Calculator"));
+    }
+
+    #[test]
+    fn every_newtype_scalar_variant_round_trips_through_json() {
+        let variants = [
+            SkillError::PermissionDenied("a".into()),
+            SkillError::ValidationFailed("b".into()),
+            SkillError::PreconditionFailed("c".into()),
+            SkillError::ExecutionFailed("d".into()),
+            SkillError::VerificationFailed("e".into()),
+            SkillError::Timeout("f".into()),
+            SkillError::Superseded("g".into()),
+            SkillError::Unknown("h".into()),
+        ];
+        for original in variants {
+            let json = serde_json::to_string(&original).unwrap_or_else(|e| panic!("{original:?} failed to serialize: {e}"));
+            let restored: SkillError = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{original:?} failed to round-trip: {e}"));
+            assert_eq!(original.to_string(), restored.to_string());
+        }
+    }
+
+    // ==== UnsupportedReasonCode (Phase 12.2J) ====
+
+    #[test]
+    fn unsupported_reason_code_serializes_as_snake_case() {
+        assert_eq!(serde_json::to_string(&UnsupportedReasonCode::NoCapability).unwrap(), "\"no_capability\"");
+        assert_eq!(serde_json::to_string(&UnsupportedReasonCode::AmbiguousIntent).unwrap(), "\"ambiguous_intent\"");
+        assert_eq!(serde_json::to_string(&UnsupportedReasonCode::LowConfidence).unwrap(), "\"low_confidence\"");
+    }
+
+    #[test]
+    fn unsupported_reason_code_round_trips_through_json() {
+        for code in [UnsupportedReasonCode::NoCapability, UnsupportedReasonCode::AmbiguousIntent, UnsupportedReasonCode::LowConfidence] {
+            let json = serde_json::to_string(&code).unwrap();
+            let restored: UnsupportedReasonCode = serde_json::from_str(&json).unwrap();
+            assert_eq!(code, restored);
+        }
+    }
+
+    #[test]
+    fn struct_like_and_unit_variants_still_round_trip_under_the_new_representation() {
+        let variants = vec![
+            SkillError::TargetNotFound { best_confidence: Some(0.3) },
+            SkillError::Cancelled,
+            SkillError::PlatformUnsupported,
+            SkillError::PermissionRevoked { category: "computer_control".into(), scope: "screen".into() },
+        ];
+        for original in variants {
+            let json = serde_json::to_string(&original).unwrap();
+            let restored: SkillError = serde_json::from_str(&json).unwrap();
+            assert_eq!(original.to_string(), restored.to_string());
+        }
     }
 }

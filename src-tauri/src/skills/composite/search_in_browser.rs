@@ -35,7 +35,14 @@ pub fn build() -> CompositeSkill {
         CompositeStep {
             skill: Arc::new(ClickElementSkill::default()),
             input_mapper: |v| serde_json::json!({ "description": v.get("description").cloned().unwrap_or(serde_json::Value::Null) }),
-            wait_for_settle_before: false,
+            // Phase 12.1E: the browser was just focused (this composite `requires_frontmost_app`
+            // and typically runs right after a `launch_app`/`focus_window` step) — its window may
+            // still be animating/rendering. Resolving the address/search bar before the screen
+            // settles was the confirmed root cause of "app no longer frontmost" / "screen never
+            // stabilized" failures. `wait_for_settle_before` is best-effort
+            // (`CompositeSkill::execute` still runs this step even if the capture chain isn't
+            // active), so this adds no new timeout, just lets the existing wait apply here too.
+            wait_for_settle_before: true,
         },
         CompositeStep {
             skill: Arc::new(TypeTextSkill::default()),
@@ -50,4 +57,29 @@ pub fn build() -> CompositeSkill {
     ];
 
     CompositeSkill::new(metadata, steps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_step_waits_for_settle_before_resolving_the_address_bar() {
+        // Phase 12.1E regression test: the confirmed root cause of "app no longer frontmost" /
+        // "screen never stabilized" failures was resolving the address/search bar immediately
+        // after the browser was focused, before its window had settled. `CompositeSkill`'s fields
+        // are private but visible to this descendant module — see this test for the guard against
+        // that regression recurring silently.
+        let composite = build();
+        assert!(composite.steps[0].wait_for_settle_before, "search_in_browser's first step (click_element) must wait for settle");
+    }
+
+    #[test]
+    fn later_steps_do_not_need_their_own_settle_wait() {
+        // Typing into an already-clicked field and pressing Return don't need a fresh settle wait
+        // — only the first step's target-resolution is at risk from a freshly-focused window.
+        let composite = build();
+        assert!(!composite.steps[1].wait_for_settle_before);
+        assert!(!composite.steps[2].wait_for_settle_before);
+    }
 }

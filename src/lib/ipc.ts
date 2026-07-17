@@ -886,13 +886,27 @@ export interface SkillOutcome {
   effects: { kind: string; description: string }[];
 }
 
+/** `skills::result::SkillError`'s wire shape — adjacently tagged (`{kind, data}`) since the
+ *  verification-fixes pass (that Rust type's own doc comment has the full story: the previous
+ *  internally-tagged representation couldn't serialize a newtype-of-scalar variant like
+ *  `PermissionDenied(String)` at all, so this shape never actually reached the frontend before —
+ *  any code that received a step error was seeing a raw serde panic message, not real data).
+ *  `data` is a bare string for most variants, an object for struct-like ones (e.g.
+ *  `permission_revoked`), or absent for unit variants (`cancelled`, `platform_unsupported`) — see
+ *  `skillErrorPresentation` (`src/lib/skillErrors.ts`) for the full kind-by-kind mapping to
+ *  friendly copy. Never render this shape directly to the user. */
+export interface SkillErrorPayload {
+  kind: string;
+  data?: unknown;
+}
+
 export interface SkillStepResult {
   seq: number;
   skill_name: string;
   /** planned | running | done | verified | failed | skipped | cancelled | awaiting_user | interrupted */
   status: string;
   outcome: SkillOutcome | null;
-  error: unknown;
+  error: SkillErrorPayload | null;
   /** How many recovery attempts this step went through before reaching `status`. */
   attempts: number;
   /** Whether this `awaiting_user` step passed the `Replan` guard (11H) — only ever `true` when
@@ -930,16 +944,28 @@ export function skillDescribe(name: string): Promise<SkillMetadata> {
   return invoke("skill_describe", { name });
 }
 
-/** What `skillPlan` resolves to: either a journaled run, or (12A) a clarifying question the UI
- *  should surface instead of guessing at an ambiguous request. */
-export type SkillPlanOutcome = { kind: "planned"; run_id: number } | { kind: "needs_clarification"; question: string };
+/** Machine-readable reason a planner-stage refusal happened (Phase 12.2J) — mirrors
+ *  `skills::result::UnsupportedReasonCode` exactly, following this codebase's established
+ *  Rust-enum-to-TS-string-literal convention (see `SkillRiskLevel`/`SkillRunMode` below). Lets the
+ *  UI branch on *why* without parsing `reason`'s free-text prose. */
+export type UnsupportedReasonCode = "no_capability" | "ambiguous_intent" | "low_confidence";
+
+/** What `skillPlan` resolves to: either a journaled run, (12A) a clarifying question, or (Phase
+ *  12.1) an honest declaration that none of Luna's capabilities cover the request — the UI should
+ *  surface either of the latter two instead of guessing or silently failing. */
+export type SkillPlanOutcome =
+  | { kind: "planned"; run_id: number }
+  | { kind: "needs_clarification"; question: string }
+  | { kind: "unsupported"; reason: string; code: UnsupportedReasonCode };
 
 /** Local-Ollama planning over the closed capability vocabulary. Intent Analysis (12A) runs first
  *  on the backend — an ambiguous request resolves to `needs_clarification` with no run journaled
  *  at all. Otherwise: Preview mode journals the plan only (call `skillRunPlan` after the user
- *  approves); Auto mode journals and executes immediately. */
-export function skillPlan(request: string, mode: SkillRunMode): Promise<SkillPlanOutcome> {
-  return invoke("skill_plan", { request, mode });
+ *  approves); Auto mode journals and executes immediately. `alreadyClarified` (Phase 12.2B) should
+ *  be `true` only when re-submitting a request that already went through one clarification round —
+ *  see `skillStore.ts`'s `answerClarification` for the only caller that ever sets it. */
+export function skillPlan(request: string, mode: SkillRunMode, alreadyClarified: boolean = false): Promise<SkillPlanOutcome> {
+  return invoke("skill_plan", { request, mode, alreadyClarified });
 }
 
 /** Runs (or, in Preview mode, only journals) a single named skill directly — bypasses the

@@ -1,7 +1,17 @@
 import { useState } from "react";
 import { Icon, type IconName } from "../components/Icon";
-import type { SkillRunMode } from "../lib/ipc";
+import type { SkillRunMode, UnsupportedReasonCode } from "../lib/ipc";
+import { friendlyErrorMessage } from "../lib/skillErrors";
 import { useSkillStore } from "../state/skillStore";
+
+/** Phase 12.2J — a short, plain-language caption per machine-readable reason code, shown under the
+ *  refusal's own free-text `reason` in `UnsupportedPanel`. Purely presentational context; the
+ *  `reason` string itself remains the primary, human-authored explanation. */
+const UNSUPPORTED_REASON_CAPTION: Record<UnsupportedReasonCode, string> = {
+  no_capability: "No matching capability.",
+  ambiguous_intent: "Still ambiguous after asking once.",
+  low_confidence: "Not confident enough to act on this.",
+};
 
 const STATUS_ICON: Record<string, IconName> = {
   planned: "clock",
@@ -198,7 +208,7 @@ function LiveProgress() {
   // Once the run summary is back, it supersedes the live event stream (it has the authoritative
   // final status per step); until then, show whatever `skill:step` events have arrived so far.
   const rows = run
-    ? run.steps.map((s) => ({ seq: s.seq, skillName: s.skill_name, status: s.status, summary: s.outcome?.human_summary ?? null, error: s.error ? String(s.error) : null, risk: s.risk }))
+    ? run.steps.map((s) => ({ seq: s.seq, skillName: s.skill_name, status: s.status, summary: s.outcome?.human_summary ?? null, error: friendlyErrorMessage(s.error), risk: s.risk }))
     : liveSteps.map((p) => ({ seq: p.seq, skillName: p.skill_name, status: p.status, summary: p.human_summary, error: p.error, risk: null }));
 
   // 12F: `run` is now populated as soon as planning finishes, in *both* modes (previously
@@ -226,7 +236,7 @@ function LiveProgress() {
 
       {run?.goal_verification && <GoalVerificationBanner achieved={run.goal_verification.achieved} reason={run.goal_verification.reason} />}
 
-      {pausedStep && <ResumePanel waitingReason={pausedStep.error ? String(pausedStep.error) : null} replanEligible={pausedStep.replan_eligible} />}
+      {pausedStep && <ResumePanel waitingReason={friendlyErrorMessage(pausedStep.error)} replanEligible={pausedStep.replan_eligible} />}
 
       {awaitingApproval && (
         <div style={{ display: "flex", gap: 8 }}>
@@ -300,11 +310,32 @@ function ClarificationPanel({ question }: { question: string }) {
   );
 }
 
+/** Phase 12.1 — shown when the planner determines none of Luna's capabilities can satisfy the
+ *  request (e.g. deleting a file: no delete capability exists yet). No run exists yet at this
+ *  point, same as `ClarificationPanel`, but unlike that panel there is nothing to answer — this is
+ *  a plain, friendly refusal, not a question. `code` (Phase 12.2J) adds a short caption naming
+ *  *why* — no matching capability, still ambiguous after one clarification round, or not confident
+ *  enough — without the UI having to parse `reason`'s prose. */
+function UnsupportedPanel({ reason, code }: { reason: string; code: UnsupportedReasonCode | null }) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6, border: "1px solid var(--line)", background: "var(--panel2)", borderRadius: 10, padding: "10px 12px" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, fontWeight: 600, color: "var(--mut)" }}>
+        <Icon name="x" size={14} />
+        Luna can&apos;t do that yet
+        {code && <span style={{ fontWeight: 400, opacity: 0.75 }}>· {UNSUPPORTED_REASON_CAPTION[code]}</span>}
+      </div>
+      <div style={{ fontSize: 12, color: "var(--mut)" }}>{reason}</div>
+    </div>
+  );
+}
+
 export function SkillsView() {
   const request = useSkillStore((s) => s.request);
   const planning = useSkillStore((s) => s.planning);
   const error = useSkillStore((s) => s.error);
   const clarificationQuestion = useSkillStore((s) => s.clarificationQuestion);
+  const unsupportedReason = useSkillStore((s) => s.unsupportedReason);
+  const unsupportedCode = useSkillStore((s) => s.unsupportedCode);
   const { setRequest, plan } = useSkillStore();
 
   const submit = () => void plan();
@@ -349,6 +380,7 @@ export function SkillsView() {
 
       {error && <div style={{ color: "var(--bad)", fontSize: 13 }}>{error}</div>}
       {clarificationQuestion && <ClarificationPanel question={clarificationQuestion} />}
+      {unsupportedReason && <UnsupportedPanel reason={unsupportedReason} code={unsupportedCode} />}
 
       <LiveProgress />
     </div>

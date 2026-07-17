@@ -25,6 +25,7 @@ use crate::world::WorldModel;
 use super::capability::{CapabilityInvocation, CapabilityRegistry, SkillStep};
 use super::context::SkillContext;
 use super::goal_verification::{self, GoalVerification};
+use super::metrics::PlannerMetrics;
 use super::planner;
 use super::registry::SkillRegistry;
 use super::result::{SkillError, SkillInput, SkillOutcome};
@@ -132,6 +133,24 @@ pub struct RunSummary {
     pub goal_verification: Option<GoalVerification>,
 }
 
+/// Phase 12.4B — decides whether a run's plan is simple/deterministic enough that the expensive
+/// holistic `goal_verification::verify_goal_completion` check (a fresh `world.snapshot()` plus up
+/// to two Ollama calls) is redundant on top of the step's own cheap `Skill::verify()`. `true` for
+/// an empty plan (`launch_app` resolved to "already frontmost" — nothing was even executed) or a
+/// single step whose capability already does its own frontmost-app check (`launch_app`/
+/// `focus_window`, both via `platform::frontmost_app_name()` — see `HANDOFF.md`'s app-launch
+/// reliability write-up). Deliberately narrow: a `click_element`/`type_text`/`press_key` step
+/// (12.4A's own execution fast path) still gets the full holistic check, because confirming a
+/// click or keystroke actually landed genuinely requires looking at the screen, unlike confirming
+/// an app came to front.
+fn plan_is_lightweight_verifiable(steps: &[StepResult]) -> bool {
+    match steps {
+        [] => true,
+        [only] => matches!(only.skill_name.as_str(), "launch_app" | "focus_window"),
+        _ => false,
+    }
+}
+
 /// Emitted as a `skill:step` Tauri event, tagged with `run_id` so the frontend can discard stale
 /// events from a run it has already moved past — mirrors `guidance::GuidanceStepPayload`'s
 /// `session_id` tagging.
@@ -185,6 +204,11 @@ pub struct SkillEngine {
     /// already-frontmost check fresh at resolve time no matter how old the cached invocation list
     /// is — so caching the *invocations*, never resolved steps, is what makes this safe.
     plan_cache: tokio::sync::Mutex<std::collections::HashMap<String, Vec<CapabilityInvocation>>>,
+    /// Phase 12.4B — shared with `commands::skills::PlannerMetricsState` (same `Arc`, constructed
+    /// once in `lib.rs`'s `.setup()`) so the verification-skip decision, made here inside `run()`,
+    /// can record its own counters at the exact point it's decided, without `run()` needing to
+    /// return anything new for the command layer to re-derive the same decision from.
+    metrics: Arc<PlannerMetrics>,
 }
 
 impl SkillEngine {
@@ -198,6 +222,7 @@ impl SkillEngine {
         input: Arc<dyn InputSynthesizer>,
         registry: Arc<SkillRegistry>,
         capabilities: Arc<CapabilityRegistry>,
+        metrics: Arc<PlannerMetrics>,
     ) -> Self {
         Self {
             app,
@@ -210,6 +235,7 @@ impl SkillEngine {
             capabilities,
             active: tokio::sync::Mutex::new(None),
             plan_cache: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+            metrics,
         }
     }
 
@@ -385,8 +411,19 @@ impl SkillEngine {
         // 12H: goal-level verification, advisory only — never changes `status`, never turns an
         // `Ok` into an `Err`. Only attempted for a genuinely successful run; a failed/cancelled/
         // paused run already has a clear enough signal without asking the model too.
+        // 12.4B: skipped entirely for a "lightweight verifiable" plan (see
+        // `plan_is_lightweight_verifiable`'s own doc comment) — its step(s) already confirmed
+        // themselves cheaply, so a second, expensive holistic check adds latency with no new
+        // signal. `goal_verification` stays `None` on this path, the same value it already takes
+        // on a snapshot failure — a caller-visible value the frontend already handles.
         match result {
             Ok(mut summary) if summary.status == "done" => {
+                if plan_is_lightweight_verifiable(&summary.steps) {
+                    self.metrics.record_verification_skipped();
+                    tracing::info!(run_id, "run: goal verification skipped (lightweight deterministic plan)");
+                    return Ok(summary);
+                }
+                self.metrics.record_verification_run();
                 let journal = runtime::DbJournal::new(self.app.clone());
                 if let Ok(Some(request)) = journal.run_request(run_id) {
                     let goal_verify_start = std::time::Instant::now();
@@ -548,6 +585,47 @@ mod tests {
     #[test]
     fn is_cacheable_plan_rejects_an_empty_plan() {
         assert!(!is_cacheable_plan(&[]));
+    }
+
+    // ==== plan_is_lightweight_verifiable (Phase 12.4B) ====
+
+    fn step_result(skill_name: &str) -> StepResult {
+        StepResult {
+            seq: 1,
+            skill_name: skill_name.to_string(),
+            status: "done".to_string(),
+            outcome: None,
+            error: None,
+            attempts: 0,
+            replan_eligible: false,
+            risk: None,
+        }
+    }
+
+    #[test]
+    fn plan_is_lightweight_verifiable_for_an_empty_plan() {
+        // `launch_app` resolved to "already frontmost" — nothing was even executed.
+        assert!(plan_is_lightweight_verifiable(&[]));
+    }
+
+    #[test]
+    fn plan_is_lightweight_verifiable_for_a_single_launch_app_or_focus_window_step() {
+        assert!(plan_is_lightweight_verifiable(&[step_result("launch_app")]));
+        assert!(plan_is_lightweight_verifiable(&[step_result("focus_window")]));
+    }
+
+    #[test]
+    fn plan_is_not_lightweight_verifiable_for_a_single_step_of_any_other_capability() {
+        // click_element/type_text/press_key genuinely need a look at the screen to confirm —
+        // unlike launch_app/focus_window, they have no cheap frontmost-app check standing in.
+        assert!(!plan_is_lightweight_verifiable(&[step_result("click_element")]));
+        assert!(!plan_is_lightweight_verifiable(&[step_result("type_text")]));
+        assert!(!plan_is_lightweight_verifiable(&[step_result("organize_folder")]));
+    }
+
+    #[test]
+    fn plan_is_not_lightweight_verifiable_for_a_multi_step_plan() {
+        assert!(!plan_is_lightweight_verifiable(&[step_result("launch_app"), step_result("focus_window")]));
     }
 
     // ==== dedup_adjacent_steps (12E) ====

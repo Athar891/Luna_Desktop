@@ -4,7 +4,7 @@ import { DEFAULT_MODEL, MODEL_LABELS, type ModelLabel } from "../lib/constants";
 import { useToastStore } from "./toastStore";
 
 export type Phase = "onboarding" | "app";
-export type View = "chat" | "files" | "connectors" | "memory" | "privacy" | "settings" | "workmode" | "skills";
+export type View = "chat" | "files" | "connectors" | "memory" | "privacy" | "settings" | "actions";
 export type Theme = "light" | "dark";
 export type ReplyLen = "Short" | "Medium" | "Long";
 export type Tone = "Formal" | "Casual" | "Playful";

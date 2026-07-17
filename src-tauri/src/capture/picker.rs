@@ -132,9 +132,7 @@ mod macos {
         unsafe impl NSObjectProtocol for PickerObserver {}
 
         unsafe impl SCContentSharingPickerObserver for PickerObserver {
-            // NOTE the lowercase "f" in "didCancelforStream" — that is the real ObjC selector
-            // ScreenCaptureKit registers (verified against the bindings' own declaration).
-            #[unsafe(method(contentSharingPicker:didCancelforStream:))]
+            #[unsafe(method(contentSharingPicker:didCancelForStream:))]
             fn did_cancel(&self, _picker: &SCContentSharingPicker, _stream: Option<&SCStream>) {
                 self.finish(PickOutcome::Cancelled);
             }

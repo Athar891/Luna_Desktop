@@ -4,19 +4,17 @@ import { useAppStore, type View } from "../state/appStore";
 import { useChatStore } from "../state/chatStore";
 import { useConnectorsStore } from "../state/connectorsStore";
 import { useWorkmodeStore } from "../state/workmodeStore";
+import { ActionsView } from "./ActionsView";
 import { ChatView } from "./ChatView";
 import { ConnectorsView } from "./ConnectorsView";
 import { FilesView } from "./FilesView";
 import { MemoryView } from "./MemoryView";
 import { PrivacyView } from "./PrivacyView";
 import { SettingsView } from "./SettingsView";
-import { SkillsView } from "./SkillsView";
-import { WorkmodeView } from "./WorkmodeView";
 
 const NAV_ITEMS: { view: View; icon: IconName; label: string; guide?: string }[] = [
   { view: "files", icon: "folder", label: "Files" },
-  { view: "workmode", icon: "folderOpen", label: "Workmode" },
-  { view: "skills", icon: "cpu", label: "Computer tasks" },
+  { view: "actions", icon: "cpu", label: "Actions" },
   { view: "connectors", icon: "globe", label: "Connectors", guide: "connectors-nav" },
   { view: "memory", icon: "memory", label: "Memory" },
   { view: "privacy", icon: "shield", label: "Privacy" },
@@ -91,7 +89,7 @@ function TitleBar() {
         <Icon name="sidebarToggle" size={16} stroke={1.7} />
       </button>
       <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 8 }}>
-        {view === "workmode" && <WorkmodeBadge />}
+        {view === "actions" && <WorkmodeBadge />}
         <NetBadge />
         {view === "chat" && (
           <button
@@ -248,10 +246,8 @@ function MainContent() {
       return <ChatView />;
     case "files":
       return <FilesView />;
-    case "workmode":
-      return <WorkmodeView />;
-    case "skills":
-      return <SkillsView />;
+    case "actions":
+      return <ActionsView />;
     case "connectors":
       return <ConnectorsView />;
     case "memory":

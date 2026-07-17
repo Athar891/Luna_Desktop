@@ -63,6 +63,20 @@ impl ClientEvent {
         };
         value.to_string()
     }
+
+    /// The wire `"type"` string for this event, exactly as [`to_json`](Self::to_json) writes it —
+    /// for diagnostics only (`[LIVE_V2_DIAG] event=realtime_protocol_event`). Never the payload.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            ClientEvent::SessionUpdate { .. } => "session.update",
+            ClientEvent::InputAudioAppend { .. } => "input_audio_buffer.append",
+            ClientEvent::UserContextItem { .. } => "conversation.item.create",
+            ClientEvent::FunctionCallOutput { .. } => "conversation.item.create",
+            ClientEvent::ResponseCreate { .. } => "response.create",
+            ClientEvent::ResponseCancel => "response.cancel",
+            ClientEvent::ItemTruncate { .. } => "conversation.item.truncate",
+        }
+    }
 }
 
 /// Server → client events Luna consumes.
@@ -89,6 +103,30 @@ pub enum ServerEvent {
     Error { code: String, message: String },
     /// Anything Luna doesn't consume. Carried by type name only.
     Unknown { event_type: String },
+}
+
+impl ServerEvent {
+    /// The wire `"type"` string this event was parsed from — for diagnostics only
+    /// (`[LIVE_V2_DIAG] event=realtime_protocol_event`). Never the payload (audio, transcript
+    /// text, tool arguments, error message). Mirrors [`parse_server_event`]'s match arms; kept as
+    /// a second, explicit mapping rather than folding logging into the parser so parsing stays a
+    /// pure `&str -> ServerEvent` function.
+    pub fn type_name(&self) -> &str {
+        match self {
+            ServerEvent::SessionCreated => "session.created",
+            ServerEvent::SessionUpdated => "session.updated",
+            ServerEvent::SpeechStarted => "input_audio_buffer.speech_started",
+            ServerEvent::SpeechStopped => "input_audio_buffer.speech_stopped",
+            ServerEvent::InputCommitted { .. } => "input_audio_buffer.committed",
+            ServerEvent::ResponseCreated { .. } => "response.created",
+            ServerEvent::AudioDelta { .. } => "response.output_audio.delta",
+            ServerEvent::AudioDone { .. } => "response.output_audio.done",
+            ServerEvent::FunctionCall { .. } => "response.function_call_arguments.done",
+            ServerEvent::ResponseDone { .. } => "response.done",
+            ServerEvent::Error { .. } => "error",
+            ServerEvent::Unknown { event_type } => event_type.as_str(),
+        }
+    }
 }
 
 fn str_field(value: &Value, field: &str) -> String {
@@ -254,6 +292,49 @@ mod tests {
             ServerEvent::Error { code, .. } => assert_eq!(code, "malformed_event"),
             other => panic!("expected Error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn client_event_type_name_matches_the_wire_type_field() {
+        let cases: Vec<(ClientEvent, &str)> = vec![
+            (ClientEvent::SessionUpdate { session: json!({}) }, "session.update"),
+            (ClientEvent::InputAudioAppend { audio_base64: "QUJD".into() }, "input_audio_buffer.append"),
+            (ClientEvent::UserContextItem { text: None, image_jpeg_base64: None }, "conversation.item.create"),
+            (ClientEvent::FunctionCallOutput { call_id: "c1".into(), output: "ok".into() }, "conversation.item.create"),
+            (ClientEvent::ResponseCreate { instructions: None }, "response.create"),
+            (ClientEvent::ResponseCancel, "response.cancel"),
+            (ClientEvent::ItemTruncate { item_id: "i1".into(), audio_end_ms: 0 }, "conversation.item.truncate"),
+        ];
+        for (event, expected_type) in cases {
+            let parsed: Value = serde_json::from_str(&event.to_json()).unwrap();
+            assert_eq!(event.type_name(), expected_type);
+            assert_eq!(parsed["type"], expected_type, "type_name must match to_json's wire type");
+        }
+    }
+
+    #[test]
+    fn server_event_type_name_round_trips_through_parse_server_event() {
+        let cases = [
+            r#"{"type":"session.created"}"#,
+            r#"{"type":"session.updated"}"#,
+            r#"{"type":"input_audio_buffer.speech_started"}"#,
+            r#"{"type":"input_audio_buffer.speech_stopped"}"#,
+            r#"{"type":"input_audio_buffer.committed","item_id":"i1"}"#,
+            r#"{"type":"response.created","response":{"id":"r1"}}"#,
+            r#"{"type":"response.output_audio.delta","response_id":"r1","item_id":"i2","delta":"cGNt"}"#,
+            r#"{"type":"response.output_audio.done","response_id":"r1","item_id":"i2"}"#,
+            r#"{"type":"response.function_call_arguments.done","response_id":"r1","call_id":"c1","name":"n","arguments":"{}"}"#,
+            r#"{"type":"response.done","response":{"id":"r1","status":"completed"}}"#,
+            r#"{"type":"error","error":{"code":"e","message":"m"}}"#,
+        ];
+        for raw in cases {
+            let expected_type: Value = serde_json::from_str(raw).unwrap();
+            let event = parse_server_event(raw);
+            assert_eq!(event.type_name(), expected_type["type"].as_str().unwrap());
+        }
+        // Unknown carries whatever type string arrived on the wire, verbatim.
+        let unknown = parse_server_event(r#"{"type":"rate_limits.updated"}"#);
+        assert_eq!(unknown.type_name(), "rate_limits.updated");
     }
 
     #[test]

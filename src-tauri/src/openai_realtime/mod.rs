@@ -12,10 +12,15 @@
 //!   clean shutdown. Conversation *semantics* (turns, barge-in, tools) live in the Live Share
 //!   voice controller, not here.
 //! - [`speech`]: the one-shot `POST /v1/audio/speech` helper for the Settings voice preview.
+//! - `diag` (crate-private): the shared `[LIVE_V2_DIAG]` sequence counter and clock that
+//!   `events`/`session` (protocol-level event-type logging) and `transport` (transport-level
+//!   close/error logging) both stamp their lines with, so the two layers correlate on one
+//!   timeline.
 //!
 //! Privacy: this module never logs event payloads — they carry user speech and screen content.
 //! The API key exists only inside the connect request; it is never stored on any struct here.
 
+pub(crate) mod diag;
 pub mod events;
 pub mod session;
 pub mod speech;

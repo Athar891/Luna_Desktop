@@ -314,4 +314,52 @@ mod tests {
     fn category_for_falls_back_to_ui_interaction_for_an_unrecognized_name() {
         assert_eq!(category_for("some_future_capability"), CapabilityCategory::UiInteraction);
     }
+
+    // ==== Phase 12.3F planner regression: the real, fully-registered vocabulary must actually
+    // respect the categories `intent::fast_path` (and the intent LLM) hand the planner — otherwise
+    // "Search Google for X" fast-pathing to `categories: [Browser]` would be pointless if the
+    // filtered vocabulary the planner LLM actually sees didn't contain `search_in_browser`. ====
+
+    fn real_registry() -> CapabilityRegistry {
+        let mut skill_registry = SkillRegistry::new();
+        crate::skills::primitive::register_all(&mut skill_registry);
+        crate::skills::composite::register_all(&mut skill_registry);
+        let mut capabilities = CapabilityRegistry::new();
+        register_all(&mut capabilities, &skill_registry);
+        capabilities
+    }
+
+    fn capability_names(described: &serde_json::Value) -> Vec<String> {
+        described["capabilities"]
+            .as_array()
+            .expect("describe_for_planner_filtered always returns a `capabilities` array")
+            .iter()
+            .map(|c| c["name"].as_str().expect("every descriptor has a name").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn browser_category_filter_on_the_real_registry_includes_search_in_browser_and_excludes_launch_app() {
+        let capabilities = real_registry();
+        let names = capability_names(&capabilities.describe_for_planner_filtered(&[CapabilityCategory::Browser]));
+        assert!(names.iter().any(|n| n == "search_in_browser"), "expected search_in_browser, got {names:?}");
+        assert!(!names.iter().any(|n| n == "launch_app"), "launch_app should not appear under a Browser-only filter, got {names:?}");
+    }
+
+    #[test]
+    fn application_category_filter_on_the_real_registry_includes_launch_app_and_excludes_search_in_browser() {
+        let capabilities = real_registry();
+        let names = capability_names(&capabilities.describe_for_planner_filtered(&[CapabilityCategory::Application]));
+        assert!(names.iter().any(|n| n == "launch_app"), "expected launch_app, got {names:?}");
+        assert!(!names.iter().any(|n| n == "search_in_browser"), "search_in_browser should not appear under an Application-only filter, got {names:?}");
+    }
+
+    #[test]
+    fn ui_interaction_category_filter_on_the_real_registry_includes_click_press_and_type() {
+        let capabilities = real_registry();
+        let names = capability_names(&capabilities.describe_for_planner_filtered(&[CapabilityCategory::UiInteraction]));
+        for expected in ["click_element", "press_key", "type_text"] {
+            assert!(names.iter().any(|n| n == expected), "expected {expected}, got {names:?}");
+        }
+    }
 }

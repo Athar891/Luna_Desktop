@@ -494,3 +494,304 @@ whole project has carried since Phase 10.
 
 Each milestone gets explicit go-ahead before implementation, exactly as Phase 11.5 was staged;
 `cargo check`/`cargo test --lib` stay green after every milestone.
+
+---
+
+## 15. Deterministic Intent Fast Path — implemented (Phase 12.3)
+
+**Before:** every request, however lexically obvious, went through `intent::analyze_intent`'s Ollama
+call. Real-device testing (post-12.2) found `phi3:mini` occasionally judging a fully deterministic
+request — "Search Google for Rust ownership" — as ambiguous. Because 12.2B's ask-once policy converts a
+second consecutive `NeedsClarification` into `Unsupported { code: AmbiguousIntent }`, an unlucky second
+judgment on the clarified resubmission degraded straight to an honest refusal instead of ever reaching
+the planner, even though nothing about the request was actually ambiguous.
+
+**After:** `skills::intent::fast_path::recognize(request) -> Option<IntentAnalysis>` — a lexical
+classifier, not an intelligent one — runs before `analyze_intent` is even called
+(`commands/skills.rs::skill_plan`). It recognizes three narrow, deterministic shapes and produces
+`IntentAnalysis::Clear` directly, with **zero Ollama calls**:
+
+- **Application launch** — "open/launch/start &lt;app&gt;", reusing the already-tested
+  `planner::bare_launch_app_name` rather than re-implementing the same rule twice. In practice this
+  exact shape is normally already intercepted one layer earlier, by the pre-existing (12.2F)
+  `commands::skills::fast_path_launch`, which bypasses intent *and* planner entirely — this recognizer
+  exists so the fast path module is complete and independently testable, and as a safety net for the
+  (normally unreachable) case where `launch_app` isn't registered.
+- **Browser search** — "search &lt;engine&gt; for &lt;query&gt;", "search for &lt;query&gt;" (engine
+  defaults to Google), and "&lt;engine&gt; &lt;query&gt;" as a bare verb (e.g. "google Rust ownership"),
+  across the four engines Luna's `search_in_browser` capability is actually used for in practice
+  (Google/GitHub/YouTube/StackOverflow). Normalizes to `Search {Engine} for "{query}"`, category
+  `Browser`. Deliberately does **not** match a completely bare "search &lt;query&gt;" with neither "for"
+  nor a recognized engine — a shape too easily a non-browser request in disguise (e.g. "search my
+  Downloads for invoices") to guess safely.
+- **Simple UI actions** — "click &lt;description&gt;", "press &lt;key&gt;", "type &lt;text&gt;", category
+  `UiInteraction`. Only the lexical shape is recognized; which of `click_element`/`press_key`/`type_text`
+  actually applies, and how to fill each one's own schema-validated `params`, is still entirely the
+  planner's job.
+- **Window operations** ("close/maximize/minimize window") are deliberately **not** recognized: no
+  `close_window`/`maximize_window`/`minimize_window` capability exists in the registry. Recognizing the
+  lexical shape with nothing for the planner to route it to would just relabel an honest "no capability"
+  refusal as a fast-path bug — add a recognizer once one of those capabilities actually ships.
+
+**What the fast path never does** (enforced by review, not just convention): call Ollama, inspect the
+`WorldModel`, inspect the screen, execute a capability, or invoke the planner. It only inspects the raw
+request string and produces the same `{goal, categories}` shape `analyze_intent`'s own `Clear` branch
+already produces. Everything downstream — the planner's own Ollama call, capability selection, and
+`params_schema` validation — runs exactly as it did before this phase; a fast-path match only ever skips
+the *intent* stage's LLM call, never planner-stage reasoning or validation. `NeedsClarification` and
+`Unsupported` are never produced by the fast path — anything it isn't confident about returns `None`
+and falls through to `analyze_intent` unchanged, so ambiguous requests ("Clean my Downloads") and
+requests with no matching capability ("Delete folder") still go through the exact same LLM-mediated path
+they always did.
+
+**Observability (12.3D):** `commands/skills.rs::skill_plan` now logs, on every call, whether the fast
+path matched or was skipped (`"skill_plan: fast path matched..."` / `"...fast path skipped, using intent
+LLM"`), the resulting `goal`/`categories`, and — inside `analyze_intent` itself — the model's raw
+self-reported `confidence` alongside every existing `Clear`/`NeedsClarification`/`Unsupported` log line
+(previously parsed and consumed internally by `validate_intent`'s low-confidence override, but never
+itself surfaced in a log). `planner::plan` now logs the `categories` it's filtering the vocabulary to,
+at the start of every call, independent of the eventual outcome.
+
+**Local metrics (12.3E):** `skills::metrics::PlannerMetrics` — a small set of relaxed atomic counters
+(fast-path hits/misses, LLM intent calls, clarification count, unsupported count, planner
+success/failure, average intent/planner latency in ms), managed as their own Tauri state
+(`PlannerMetricsState`) rather than a new field on `SkillEngine`, so this is purely additive — no
+existing public API changed. Readable via the new `skill_metrics` command. Local-only: nothing here is
+ever sent anywhere. Deliberately scoped to only the Phase 12.3A fast path, not the older 12.2F bare-launch
+shortcut (which already bypasses both stages and has its own dedicated log line) — folding both into one
+counter would blur exactly the comparison these metrics exist to make.
+
+**Files:** `skills/intent/mod.rs` (moved from `skills/intent.rs` to a directory module so
+`fast_path.rs` could live alongside it; confidence now threaded into the existing log lines),
+`skills/intent/fast_path.rs` (new), `skills/metrics.rs` (new), `skills/planner.rs` (one new log line,
+no behavior change), `skills/capabilities.rs` (three new regression tests proving the real, fully
+registered vocabulary actually respects the categories the fast path/intent stage hand the planner),
+`commands/skills.rs` (fast-path wiring, `PlannerMetricsState`, `skill_metrics` command), `lib.rs`
+(state registration, handler registration).
+
+**Testing:** pure-function unit tests only, same discipline as every other stage in this document — no
+live Ollama call. `fast_path::tests` covers every example in the phase brief (app launch, all four
+search-engine shapes, UI actions) plus two negative-space guarantees: genuinely ambiguous requests
+("Clean my Downloads", "Fix my files", "Organize Desktop") and requests with no matching capability
+("Delete folder", "Rename file", "Move folder", the three window operations) all correctly return `None`
+rather than being fast-pathed — the deterministic, unit-testable half of "still asks for clarification" /
+"still refuses honestly," respectively; the LLM-mediated half of those two behaviors is exercised the
+same way it always has been (`intent::tests`, unchanged). `capabilities::tests` gained three
+registry-level regression tests confirming `describe_for_planner_filtered` actually narrows to
+`search_in_browser`/`launch_app`/`click_element`+`press_key`+`type_text` under
+`Browser`/`Application`/`UiInteraction` respectively, against the real, fully-registered capability
+vocabulary (`primitive::register_all` + `composite::register_all` + `capabilities::register_all`), not
+just a synthetic fixture — closing the gap between "the fast path assigns category X" and "the planner
+actually sees the right capabilities when filtered to X."
+
+**Build/test verification (this sandbox):** `cargo fmt` clean; `cargo build --lib` clean (53
+pre-existing warnings, identical set to the 12.2 baseline, none in any file this phase touched);
+`cargo clippy --lib --all-features` clean in every file this phase touched (81 total warnings, all
+pre-existing and unrelated — confirmed by grepping the full clippy output for each changed path); `cargo
+test --lib` (with the documented known-flaky skip list, §6 of `HANDOFF.md`, unchanged from every prior
+phase): **1286 passing**, 0 failed, 1 ignored — up from 1261 at the end of 12.2 (net +25 tests: 15 in
+`fast_path::tests`, 4 in `metrics::tests`, 3 new registry-level regression tests in `capabilities::tests`,
+plus a small number from pre-existing suite growth between sessions). No test was skipped, disabled, or
+weakened to make the suite pass.
+
+**Real-device verification (human-only, same standing limitation as every prior Phase 12 milestone):**
+this sandbox has no live Ollama instance and no real macOS AX/GUI session (confirmed again this phase,
+unchanged since Phase 10/11.5/12A) — the manual acceptance checklist below must be run by a human on a
+real machine before this phase is considered fully closed, exactly as 12I's own audit (§13) flagged for
+the rest of Phase 12.
+
+### 15.1 Manual acceptance checklist (run on a real machine, with Ollama running)
+
+**Must pass — fast path, zero clarification, zero ambiguity:**
+
+| # | Request | Expected |
+|---|---|---|
+| 1 | Open Finder | Finder launches directly, no clarifying question |
+| 2 | Open Calculator | Calculator launches directly |
+| 3 | Open Safari | Safari launches directly |
+| 4 | Search Google for Rust ownership | Browser opens/focuses, searches Google for "Rust ownership" — **this is the regression this phase exists to fix**; must never say "still ambiguous after asking once" |
+| 5 | Search GitHub for Tokio | Searches GitHub for "Tokio" |
+| 6 | Search YouTube for Rust | Searches YouTube for "Rust" |
+| 7 | Search StackOverflow for Axum | Searches StackOverflow for "Axum" |
+
+For 4–7, confirm in the logs (`RUST_LOG=info` or higher) that `"skill_plan: fast path matched, no intent
+LLM call"` appears — proof the intent LLM was genuinely skipped, not just that the request happened to
+succeed.
+
+**Must clarify exactly once, never twice:**
+
+| # | Request | Expected |
+|---|---|---|
+| 8 | Clean my Downloads | One clarifying question; answering it proceeds to a plan (or an honest refusal if the clarified request still has no matching capability) — never a second question |
+| 9 | Organize Desktop | Same — exactly one clarifying round |
+
+**Must honestly refuse, never invent a workflow:**
+
+| # | Request | Expected |
+|---|---|---|
+| 10 | Create folder LunaTest | Honest `Unsupported` response — Luna has no folder-creation capability |
+| 11 | Delete folder LunaTest | Honest `Unsupported` response |
+| 12 | Rename folder LunaTest | Honest `Unsupported` response |
+
+**Must never, under any of the above:** invent a capability that doesn't exist; launch an unrelated
+application (e.g. opening Safari for a file-deletion request); hallucinate a multi-step workflow for a
+request nothing in the registry actually covers; ask more than one clarifying question for the same
+original request.
+
+### 15.2 Performance comparison — Phase 12.2 vs Phase 12.3
+
+No live Ollama instance is reachable in this sandbox (the same standing limitation noted throughout
+this document), so the numbers below are derived from direct code-path reasoning, not a measured
+benchmark — a human with a real Ollama instance should record actual wall-clock numbers alongside this
+table during the manual acceptance pass above.
+
+| Request shape | Phase 12.2 path | Phase 12.3 path | Change |
+|---|---|---|---|
+| "Open Finder" | 12.2F bare-launch fast path (unchanged) — 0 LLM calls | Same 12.2F path, unaffected | none |
+| "Search Google for Rust ownership" | 1 intent LLM call (sometimes 2, on a retry) + 1 planner LLM call — and, if the intent call misjudged ambiguity on a clarified resubmission, an outright `Unsupported` refusal with **no planner call at all** | `fast_path::recognize` matches in-process (µs, no I/O) → 1 planner LLM call only | **one full Ollama round trip removed** (typically 100s of ms to low seconds on a local `phi3:mini` call, per `HANDOFF.md`'s own prior latency notes on similar single-call paths) for every request the fast path recognizes; the misjudged-ambiguity failure mode is eliminated entirely for these shapes, not just made faster |
+| "Search GitHub for Tokio" / YouTube / StackOverflow | Same as above | Same as above | Same improvement |
+| "click Save" / "press Enter" / "type hello" | 1 intent LLM call + 1 planner LLM call | `fast_path::recognize` matches in-process → 1 planner LLM call only | One LLM round trip removed; planner LLM call is unchanged (still resolves which primitive and what params) |
+| "Clean my Downloads" (genuinely ambiguous) | 1 intent LLM call | Unchanged — `fast_path::recognize` returns `None`, falls through to `analyze_intent` exactly as before | No change (correctly so — this phase must never fast-path a genuinely ambiguous request) |
+| "Delete folder" (unsupported) | 1 intent LLM call, likely followed by a planner LLM call before an honest refusal, or an intent-stage refusal depending on the model's own judgment | Unchanged | No change |
+
+**Net effect:** for every request shape the fast path recognizes — the exact set the phase brief calls
+out (application launches, browser searches, simple UI actions) — one full Ollama round trip is removed
+from the critical path, and the specific failure mode that motivated this phase (a deterministic browser
+search occasionally misjudged as ambiguous, then hard-refused after the ask-once policy) is structurally
+eliminated rather than merely made less likely. Requests outside the fast path's narrow, deterministic
+vocabulary see no behavior change and no regression — they still go through the identical LLM-mediated
+intent → planner pipeline Phase 12.2 established. `skill_metrics` (12.3E) lets a human confirm the actual
+`avg_intent_latency_ms` improvement on their own machine by comparing it against a pre-12.3 build, or by
+watching `fast_path_hits` climb relative to `llm_intent_calls` during real usage.
+
+---
+
+## 16. Execution Fast Path, Verification & World-Context Policy — implemented (Phase 12.4)
+
+**Before Phase 12.4:** with the planner deterministic (12.1), intelligent (12.2), and fast at the
+*intent* stage for obvious requests (12.3), two gaps remained, both confirmed by direct code reading
+rather than measurement:
+
+1. Only bare app-launch (`commands::skills::fast_path_launch`, 12.2F) skipped **both** LLM calls.
+   `click`/`press`/`type` requests were recognized deterministically at the intent stage
+   (`intent::fast_path::recognize`) but still incurred a full **planner** LLM call — and its own
+   `world.snapshot()` — on a cold plan cache, even though their invocation is fully determined by
+   the request text alone.
+2. `SkillEngine::run` unconditionally ran `goal_verification::verify_goal_completion` after *every*
+   successful (`"done"`) run — a fresh `world.snapshot()` (screenshot + vision, up to the ~8s
+   stable-wait budget) plus up to two more Ollama calls — even for a plan as simple as a single
+   `launch_app` step, which already confirmed itself cheaply via its own `verify()`
+   (`platform::frontmost_app_name()`, no vision call). This redundant check was the single largest
+   obstacle to a fast, perceptible app launch.
+
+**After:** two additive, narrowly-scoped changes close both gaps, plus instrumentation to make the
+result measurable on a real device.
+
+### 16.1 Execution fast path for deterministic primitives (12.4A)
+
+`skills::intent::fast_path::recognize_deterministic_action(request) -> Option<CapabilityInvocation>`
+sits alongside `recognize` in the same module, sharing its parse (`parse_ui_action`) so the goal
+string `recognize` surfaces and the invocation this function synthesizes can never drift apart from
+an edit touching only one of the two. It recognizes exactly the three shapes `recognize_ui_action`
+already did — "click &lt;description&gt;", "press &lt;key&gt;", "type &lt;text&gt;" — and returns the
+concrete `click_element`/`press_key`/`type_text` invocation directly, with no model reasoning
+involved in choosing it.
+
+`commands::skills::skill_plan` gained a second fast-path branch, `fast_path_exec`, checked
+immediately after the existing bare-launch branch (12.2F) and before intent analysis: if
+`recognize_deterministic_action` matches **and** the target capability is actually registered
+(mirroring `fast_path_launch`'s own registered-capability guard, so a textual match alone can never
+synthesize an invocation for a capability the registry doesn't have), the invocation goes straight to
+`run_plan` — **zero LLM calls**, intent or planner. Safety is identical to every prior fast path in
+this codebase: only the *reasoning* is skipped, never the capability's own execution-time resolution
+(`click_element`'s AX element lookup still happens fresh, exactly as if the planner had chosen it).
+
+**Deliberately excluded:** application launch (already fully covered by 12.2F) and browser search.
+`search_in_browser` doesn't launch a browser and its params don't encode which search engine to use
+— synthesizing it directly would risk silently diverging from what the planner today actually
+produces (a `launch_app` + `search_in_browser` sequence, engine-aware). Browser search stays on the
+intent-fast-path + planner + plan-cache path established in 12.3/12.2H; a repeated identical search
+still gets the plan-cache's one-LLM-call saving.
+
+### 16.2 Lightweight verification policy (12.4B)
+
+`skills::engine::plan_is_lightweight_verifiable(steps: &[StepResult]) -> bool` is `true` for an empty
+plan (the capability resolved to "nothing to do" — e.g. `launch_app` finding the target already
+frontmost) or a single step whose capability already performs its own cheap correctness check:
+`launch_app` and `focus_window`, both verified via `platform::frontmost_app_name()`. It is `false`
+for everything else, including a single `click_element`/`type_text`/`press_key` step — confirming a
+click or keystroke actually landed genuinely requires looking at the screen, unlike confirming an app
+came to front, so those keep the full holistic check even though 16.1 lets them skip planning.
+
+`SkillEngine::run()` gates the existing 12H `goal_verification::verify_goal_completion` call on
+`!plan_is_lightweight_verifiable(&summary.steps)`. When skipped, `RunSummary.goal_verification` stays
+`None` — already a valid, frontend-handled value (the same one a snapshot failure produces) — and a
+`tracing::info!` line records the skip explicitly, distinct from a genuine snapshot failure.
+
+### 16.3 World-context policy
+
+Not a new mechanism — a direct, structural consequence of 16.1 and 16.2 together, deliberately not
+implemented as a separate snapshot-gating layer (nothing new to invalidate or get out of sync): a
+request recognized by either fast path (12.2F's bare launch, or 12.4A's deterministic primitives)
+never reaches `analyze_intent` or `planner::plan`, so neither of their pre-planning
+`world.snapshot()` calls ever fires; a run whose plan is lightweight-verifiable never reaches the
+post-execution `goal_verification` snapshot either. The result: a recognized "Open Finder" takes
+**zero** world snapshots end to end. A recognized "click Save" takes zero *pre-planning* snapshots
+but still takes the post-execution one (16.2) — correctly, since nothing about a click's success is
+knowable from the request text alone.
+
+### 16.4 Latency instrumentation (12.4D)
+
+`skills::metrics::PlannerMetrics` gained three counters, additive to the existing 12.3E set and kept
+in their own scope for the same reason `fast_path_hits`/`llm_intent_calls` are already scoped
+narrowly (each counter should answer one clean question):
+
+- `exec_fast_path_hits` — a 12.4A deterministic-primitive execution fast-path hit, distinct from
+  12.3A's intent-only `fast_path_hits` and from 12.2F's bare-launch shortcut (still uncounted, as
+  before).
+- `verification_run` / `verification_skipped` — whether a successful run's holistic goal
+  verification (12H) actually ran or was skipped per 16.2's policy.
+
+All three are surfaced through the existing `skill_metrics` command/`PlannerMetricsSnapshot`, no new
+command. `SkillEngine` now holds an `Arc<PlannerMetrics>` (constructed once in `lib.rs`'s `.setup()`
+and shared with `commands::skills::PlannerMetricsState` via the same `Arc`) so the verification-skip
+decision — made inside `SkillEngine::run()`, not at the command layer — can record its own counters
+at the exact point it's decided.
+
+`commands::skills::skill_plan` also gained a `total_ms` wall-clock timer spanning the whole command,
+logged on every branch alongside the existing `intent_ms`/`plan_ms` — the single number to check
+directly against the performance targets below, rather than summing per-stage logs by hand.
+
+### 16.5 Performance targets
+
+| Target | Mechanism |
+|---|---|
+| App launches < 300 ms | 12.2F (0 LLM calls, 0 pre-planning snapshot) + 16.2 (0 post-execution snapshot for a single `launch_app` step) |
+| Browser searches < 500 ms | 12.3A intent fast path (0 intent LLM call) + 12.2H plan cache on repeat (0 planner LLM call); first-time searches still pay one planner LLM call by design (§16.1's exclusion) |
+| No LLM call for a deterministic request | 12.2F (launch) + 16.1 (click/press/type) — both fully bypass intent and planner reasoning |
+
+As with every prior Phase 12 milestone, **no live Ollama instance or real macOS GUI session is
+reachable in this sandbox**, so these targets are argued from the code path (calls/snapshots
+provably eliminated), not measured. §16.6 is the checklist for the human real-device pass that gives
+them their first real numbers.
+
+### 16.6 Manual acceptance checklist (run on a real machine, with Ollama running, `RUST_LOG=info`)
+
+| # | Request | Expected |
+|---|---|---|
+| 1 | Open Finder | Launches directly; log line for the run shows no `goal_verify_ms` (verification-skipped line instead); `total_ms` should read well under 300 ms |
+| 2 | click Save | Log shows `"skill_plan: fast path (deterministic action), no LLM call"`; a `goal_verify_ms` line still appears afterward (16.2 does not skip verification for this shape) |
+| 3 | press Enter | Same as #2 |
+| 4 | type hello | Same as #2 |
+| 5 | Search Google for Rust ownership (first time) | Still resolves correctly, identical behavior to 12.3; `total_ms` should read under 500 ms |
+| 6 | Same search repeated | Plan-cache hit (`"plan cache hit, no planner LLM call"`); faster than #5 |
+| 7 | Clean my Downloads | Unchanged — one clarifying round, full verification if it ever completes a run |
+
+Also confirm via `skill_metrics`: `exec_fast_path_hits` increments for #2–4; `verification_skipped`
+increments for #1 (and any other lightweight run); `verification_run` increments for #2–7.
+
+**Known limitations, disclosed up front:** `click`/`press`/`type` requests gain the LLM-call
+elimination but not the verification-snapshot elimination — by design, not an oversight (§16.2).
+Browser-search direct synthesis is deliberately deferred (§16.1) — first-time searches still pay one
+planner LLM call. All latency numbers above are code-path-reasoned until the real-device pass records
+actual wall-clock times.

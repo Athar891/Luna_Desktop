@@ -195,6 +195,7 @@ pub(crate) fn bare_launch_app_name(request: &str) -> Option<String> {
 /// no intent-derived categories to work with) to show the full, unfiltered vocabulary, exactly
 /// today's pre-12.2 behavior.
 pub async fn plan(request: &str, ollama_client: &reqwest::Client, model: &str, capabilities: &CapabilityRegistry, world: &WorldModel, categories: &[super::capability::CapabilityCategory]) -> Result<PlanOutcome, SkillError> {
+    tracing::info!(?categories, "planner: filtering capability vocabulary");
     let capabilities_json = capabilities.describe_for_planner_filtered(categories);
     let snapshot = world.snapshot().await.ok();
     let digest = snapshot.as_deref().map(WorldSnapshot::digest);

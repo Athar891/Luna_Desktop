@@ -10,6 +10,7 @@
 //! `None` means the connection is gone (server close, network error, or shutdown) — `reader_exit`
 //! (Phase 9H.1.2) is what preserves *why*, instead of that fact being discarded at this boundary.
 
+use super::diag;
 use super::RealtimeError;
 use futures_util::{SinkExt, StreamExt};
 use std::future::Future;
@@ -145,6 +146,81 @@ fn classify_reader_stream_item(item: Option<Result<Message, WsError>>) -> Reader
     }
 }
 
+/// Diagnostics-only companion to [`classify_reader_stream_item`]: logs the transport detail that
+/// function's classification deliberately discards (close code/reason, IO error kind/raw OS
+/// error, other error variant names), without influencing — or being influenced by — the
+/// classification itself. Called by reference, before the item is moved into
+/// `classify_reader_stream_item`, so it can never change what that function returns. Logs
+/// transport metadata only: never a message payload, header, or an error's own `Display`/`Debug`
+/// (which can echo request/response detail). Every line is stamped with `diag`'s shared
+/// sequence/clock — the same one `session.rs` stamps protocol event-type logs with — so a
+/// transport failure here can be correlated against the last inbound/outbound protocol events by
+/// `seq` alone.
+fn log_reader_stream_diagnostics(item: &Option<Result<Message, WsError>>) {
+    match item {
+        Some(Ok(Message::Close(Some(frame)))) => {
+            eprintln!(
+                "[LIVE_V2_DIAG] event=websocket_close_frame seq={} ts_ms={} code={} reason={:?}",
+                diag::next_seq(),
+                diag::now_ts_ms(),
+                u16::from(frame.code),
+                frame.reason.as_str()
+            );
+        }
+        Some(Ok(Message::Close(None))) => {
+            eprintln!("[LIVE_V2_DIAG] event=websocket_close_frame seq={} ts_ms={} code=none reason=\"\"", diag::next_seq(), diag::now_ts_ms());
+        }
+        Some(Err(WsError::Io(io_error))) => match io_error.raw_os_error() {
+            Some(raw) => eprintln!(
+                "[LIVE_V2_DIAG] event=websocket_io_error seq={} ts_ms={} kind={:?} raw_os_error={}",
+                diag::next_seq(),
+                diag::now_ts_ms(),
+                io_error.kind(),
+                raw
+            ),
+            None => eprintln!(
+                "[LIVE_V2_DIAG] event=websocket_io_error seq={} ts_ms={} kind={:?}",
+                diag::next_seq(),
+                diag::now_ts_ms(),
+                io_error.kind()
+            ),
+        },
+        Some(Err(error)) => {
+            eprintln!(
+                "[LIVE_V2_DIAG] event=websocket_transport_error seq={} ts_ms={} variant={}",
+                diag::next_seq(),
+                diag::now_ts_ms(),
+                ws_error_variant_name(error)
+            );
+        }
+        _ => {}
+    }
+}
+
+/// The outer variant name of a `tungstenite::Error`, for diagnostics only — structural, never
+/// `.to_string()`/`Display`/`Debug` (same discipline as [`classify_read_error`]). `Io` is logged
+/// separately by [`log_reader_stream_diagnostics`] with richer detail and never reaches this
+/// match arm in practice, but is named here for completeness rather than folded into the
+/// wildcard.
+fn ws_error_variant_name(error: &WsError) -> &'static str {
+    match error {
+        WsError::ConnectionClosed => "ConnectionClosed",
+        WsError::AlreadyClosed => "AlreadyClosed",
+        WsError::Io(_) => "Io",
+        WsError::Tls(_) => "Tls",
+        WsError::Capacity(_) => "Capacity",
+        WsError::Protocol(_) => "Protocol",
+        WsError::WriteBufferFull(_) => "WriteBufferFull",
+        WsError::Utf8(_) => "Utf8",
+        WsError::AttackAttempt => "AttackAttempt",
+        WsError::Url(_) => "Url",
+        WsError::Http(_) => "Http",
+        WsError::HttpFormat(_) => "HttpFormat",
+        #[allow(unreachable_patterns)]
+        _ => "Other",
+    }
+}
+
 pub trait RealtimeConnector: Send + Sync {
     fn connect(&self, request: ConnectRequest) -> BoxFuture<'static, Result<RealtimeConnection, RealtimeError>>;
 }
@@ -203,7 +279,9 @@ impl RealtimeConnector for TungsteniteConnector {
             // the one case (consumer already gone) that must never publish one at all.
             tokio::spawn(async move {
                 let exit_reason = loop {
-                    match classify_reader_stream_item(ws_stream.next().await) {
+                    let item = ws_stream.next().await;
+                    log_reader_stream_diagnostics(&item);
+                    match classify_reader_stream_item(item) {
                         ReaderStreamItem::Forward(text) => {
                             if incoming_tx.send(text).await.is_err() {
                                 break None; // consumer gone — never published as a failure reason
@@ -377,6 +455,94 @@ mod reader_exit_provenance_tests {
     // The full consumer-gone regression (dropping `FakeRemote::reader_exit` without sending, then
     // observing `RealtimeSession::recv()`) lives in `session.rs`'s test module, which owns the
     // `RealtimeConnection` this module's `FakeConnector` produces.
+}
+
+#[cfg(test)]
+mod reader_stream_diagnostics_tests {
+    //! Proves `log_reader_stream_diagnostics` is purely a side-effecting companion:
+    //! calling it never changes what `classify_reader_stream_item` subsequently returns for the
+    //! same item. Does not assert on captured stderr text (no test-safe way to capture `eprintln!`
+    //! output without a global writer seam, which would be a larger refactor than this diagnostics
+    //! change warrants) — instead each test calls the logger, then re-runs the existing
+    //! classification assertions from `reader_exit_provenance_tests` on the *same* item, proving
+    //! the logging call left classification untouched.
+    use super::*;
+    use tokio_tungstenite::tungstenite::error::{CapacityError, ProtocolError, TlsError};
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+
+    #[test]
+    fn close_frame_with_reason_logs_and_still_classifies_as_server_close() {
+        let frame = CloseFrame { code: CloseCode::Policy, reason: "policy violation".into() };
+        let item = Some(Ok(Message::Close(Some(frame))));
+        log_reader_stream_diagnostics(&item); // must not panic or consume `item`
+        let outcome = classify_reader_stream_item(item);
+        assert!(matches!(outcome, ReaderStreamItem::Exit(ReaderExitReason::ServerClose)));
+    }
+
+    #[test]
+    fn close_frame_without_payload_logs_and_still_classifies_as_server_close() {
+        let item = Some(Ok(Message::Close(None)));
+        log_reader_stream_diagnostics(&item);
+        let outcome = classify_reader_stream_item(item);
+        assert!(matches!(outcome, ReaderStreamItem::Exit(ReaderExitReason::ServerClose)));
+    }
+
+    #[test]
+    fn io_error_logs_kind_and_raw_os_error_and_still_classifies_as_io() {
+        let error = WsError::Io(std::io::Error::from_raw_os_error(32)); // EPIPE / BrokenPipe
+        let item = Some(Err(error));
+        log_reader_stream_diagnostics(&item);
+        let outcome = classify_reader_stream_item(item);
+        assert!(matches!(outcome, ReaderStreamItem::Exit(ReaderExitReason::ReadError(RealtimeReadErrorClass::Io))));
+    }
+
+    #[test]
+    fn io_error_without_raw_os_error_does_not_panic_and_still_classifies_as_io() {
+        let error = WsError::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"));
+        let item = Some(Err(error));
+        log_reader_stream_diagnostics(&item);
+        let outcome = classify_reader_stream_item(item);
+        assert!(matches!(outcome, ReaderStreamItem::Exit(ReaderExitReason::ReadError(RealtimeReadErrorClass::Io))));
+    }
+
+    #[test]
+    fn protocol_error_logs_variant_and_still_classifies_as_protocol() {
+        let item = Some(Err(WsError::Protocol(ProtocolError::WrongHttpMethod)));
+        log_reader_stream_diagnostics(&item);
+        let outcome = classify_reader_stream_item(item);
+        assert!(matches!(outcome, ReaderStreamItem::Exit(ReaderExitReason::ReadError(RealtimeReadErrorClass::Protocol))));
+    }
+
+    #[test]
+    fn text_and_binary_frames_are_untouched_by_the_logger() {
+        let text_item = Some(Ok(Message::Text("hello".into())));
+        log_reader_stream_diagnostics(&text_item);
+        assert!(matches!(classify_reader_stream_item(text_item), ReaderStreamItem::Forward(t) if t == "hello"));
+
+        let binary_item = Some(Ok(Message::Binary(vec![1, 2, 3].into())));
+        log_reader_stream_diagnostics(&binary_item);
+        assert!(matches!(classify_reader_stream_item(binary_item), ReaderStreamItem::Ignore));
+    }
+
+    #[test]
+    fn stream_end_is_untouched_by_the_logger() {
+        let item: Option<Result<Message, WsError>> = None;
+        log_reader_stream_diagnostics(&item);
+        assert!(matches!(classify_reader_stream_item(item), ReaderStreamItem::Exit(ReaderExitReason::StreamEnded)));
+    }
+
+    #[test]
+    fn ws_error_variant_name_covers_every_currently_compiled_variant_explicitly() {
+        assert_eq!(ws_error_variant_name(&WsError::ConnectionClosed), "ConnectionClosed");
+        assert_eq!(ws_error_variant_name(&WsError::AlreadyClosed), "AlreadyClosed");
+        assert_eq!(ws_error_variant_name(&WsError::AttackAttempt), "AttackAttempt");
+        assert_eq!(ws_error_variant_name(&WsError::Tls(TlsError::InvalidDnsName)), "Tls");
+        assert_eq!(ws_error_variant_name(&WsError::Capacity(CapacityError::TooManyHeaders)), "Capacity");
+        assert_eq!(ws_error_variant_name(&WsError::Protocol(ProtocolError::WrongHttpMethod)), "Protocol");
+        assert_eq!(ws_error_variant_name(&WsError::Utf8("bad byte sequence".into())), "Utf8");
+        assert_eq!(ws_error_variant_name(&WsError::Io(std::io::Error::from_raw_os_error(32))), "Io");
+    }
 }
 
 #[cfg(test)]

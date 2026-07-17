@@ -329,7 +329,12 @@ function UnsupportedPanel({ reason, code }: { reason: string; code: UnsupportedR
   );
 }
 
-export function SkillsView() {
+/** The "Computer tasks" flow — free-text request → intent → planner → execution. Extracted as a
+ *  plain (non-page) panel so `ActionsView` can compose it alongside the "Organize a folder" panel
+ *  under one shared page header, rather than each feature owning its own full page. No logic
+ *  changed from the prior standalone `SkillsView` — only the outer page wrapper and header (now
+ *  owned by `ActionsView`) were removed. */
+export function SkillsPanel() {
   const request = useSkillStore((s) => s.request);
   const planning = useSkillStore((s) => s.planning);
   const error = useSkillStore((s) => s.error);
@@ -341,16 +346,7 @@ export function SkillsView() {
   const submit = () => void plan();
 
   return (
-    <div style={{ flex: 1, minWidth: 0, padding: "24px 30px", display: "flex", flexDirection: "column", gap: 16, overflowY: "auto" }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <Icon name="cpu" size={20} style={{ color: "var(--accL)" }} />
-        <div style={{ fontFamily: "var(--font-heading)", fontSize: 18, fontWeight: 600 }}>Computer tasks</div>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--accL)", background: "var(--accSoft)", padding: "4px 11px", borderRadius: 99 }}>
-          <Icon name="hand" size={12} />
-          screen control
-        </span>
-      </div>
-
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <div style={{ fontSize: 13, color: "var(--mut)", lineHeight: 1.6, maxWidth: 640 }}>
         Describe a task — Luna plans it as a sequence of skills (click, type, open apps, organize files), then, in Preview Mode, shows you
         exactly what it intends to do before touching anything.

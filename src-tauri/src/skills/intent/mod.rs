@@ -42,6 +42,8 @@ use crate::world::WorldModel;
 use super::capability::{parse_capability_category, CapabilityCategory, CapabilityRegistry};
 use super::result::UnsupportedReasonCode;
 
+pub mod fast_path;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntentConfidence {
     High,
@@ -201,15 +203,19 @@ pub async fn analyze_intent(request: &str, ollama_client: &reqwest::Client, mode
                 break;
             }
         };
+        // Captured before `validate_intent` consumes `parsed` — Phase 12.3D observability: the
+        // model's self-reported confidence is otherwise only ever read once, inside
+        // `validate_intent`'s low-confidence override, and then dropped.
+        let confidence = parsed.confidence.clone();
         let Some(analysis) = validate_intent(parsed) else {
-            tracing::info!(attempt, "intent: rejected attempt — deterministic, not retrying");
+            tracing::info!(attempt, ?confidence, "intent: rejected attempt — deterministic, not retrying");
             break;
         };
         let analysis = apply_ask_once_policy(analysis, already_clarified);
         match &analysis {
-            IntentAnalysis::Clear { .. } => tracing::info!(attempt, "intent: clear"),
-            IntentAnalysis::NeedsClarification { .. } => tracing::info!(attempt, "intent: needs clarification"),
-            IntentAnalysis::Unsupported { reason, code } => tracing::info!(attempt, reason, ?code, "intent: refusing rather than guessing"),
+            IntentAnalysis::Clear { goal, categories } => tracing::info!(attempt, ?confidence, goal, ?categories, "intent: clear"),
+            IntentAnalysis::NeedsClarification { .. } => tracing::info!(attempt, ?confidence, "intent: needs clarification"),
+            IntentAnalysis::Unsupported { reason, code } => tracing::info!(attempt, ?confidence, reason, ?code, "intent: refusing rather than guessing"),
         }
         return analysis;
     }

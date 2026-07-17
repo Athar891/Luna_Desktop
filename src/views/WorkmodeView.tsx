@@ -218,7 +218,7 @@ function Workspace() {
   const submit = () => void generatePlan();
 
   return (
-    <div style={{ flex: 1, minWidth: 0, padding: "24px 30px", display: "flex", flexDirection: "column", gap: 16, overflowY: "auto" }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <Icon name="folderOpen" size={20} style={{ color: "var(--accL)" }} />
         <div style={{ fontFamily: "var(--font-heading)", fontSize: 18, fontWeight: 600 }}>{folderLabel()}</div>
@@ -266,30 +266,37 @@ function Workspace() {
 function ActivationFlow() {
   const grantAccess = useWorkmodeStore((s) => s.grantAccess);
 
+  // Downgraded from a full-page vertically-centered layout (the prior standalone `WorkmodeView`'s
+  // own page) to a natural-height block — this now renders nested inside `ActionsView`'s
+  // collapsible "Organize a folder" disclosure, where a `flex:1`/centered layout would be
+  // meaningless (nothing to center within) rather than merely smaller.
   return (
-    <div style={{ flex: 1, minWidth: 0, padding: "24px 30px", display: "flex", flexDirection: "column", overflowY: "auto" }}>
-      <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 16, textAlign: "center", padding: "40px 20px" }}>
-        <div style={{ width: 78, height: 78, borderRadius: 20, background: "var(--accSoft)", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--accL)" }}>
-          <Icon name="folderOpen" size={38} />
-        </div>
-        <h2 style={{ margin: 0, fontFamily: "var(--font-heading)", fontSize: 20 }}>Let Luna organize a folder</h2>
-        <div style={{ maxWidth: 420, fontSize: 13.5, lineHeight: 1.6, color: "var(--mut)" }}>
-          Workmode can create folders, sort, and rename files — but only inside one folder you approve. Luna never touches anything
-          outside it, and never deletes files. Every action is logged.
-        </div>
-        <button
-          onClick={() => void grantAccess()}
-          style={{ display: "inline-flex", alignItems: "center", gap: 8, background: "var(--acc)", color: "#fff", border: "none", borderRadius: 11, padding: "11px 22px", fontSize: 14, fontWeight: 600, cursor: "pointer" }}
-        >
-          <Icon name="folder" size={16} />
-          Choose a folder
-        </button>
+    <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 16, textAlign: "center", padding: "24px 20px" }}>
+      <div style={{ width: 56, height: 56, borderRadius: 16, background: "var(--accSoft)", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--accL)" }}>
+        <Icon name="folderOpen" size={28} />
       </div>
+      <h2 style={{ margin: 0, fontFamily: "var(--font-heading)", fontSize: 20 }}>Let Luna organize a folder</h2>
+      <div style={{ maxWidth: 420, fontSize: 13.5, lineHeight: 1.6, color: "var(--mut)" }}>
+        Workmode can create folders, sort, and rename files — but only inside one folder you approve. Luna never touches anything
+        outside it, and never deletes files. Every action is logged.
+      </div>
+      <button
+        onClick={() => void grantAccess()}
+        style={{ display: "inline-flex", alignItems: "center", gap: 8, background: "var(--acc)", color: "#fff", border: "none", borderRadius: 11, padding: "11px 22px", fontSize: 14, fontWeight: 600, cursor: "pointer" }}
+      >
+        <Icon name="folder" size={16} />
+        Choose a folder
+      </button>
     </div>
   );
 }
 
-export function WorkmodeView() {
+/** The "Organize a folder" flow — pick a folder → scan → classify → plan → approve → move files.
+ *  Extracted as a plain (non-page) panel so `ActionsView` can nest it inside a collapsible
+ *  disclosure alongside `SkillsPanel`, rather than each feature owning its own full page. No logic
+ *  changed from the prior standalone `WorkmodeView` — only `Workspace`'s and `ActivationFlow`'s
+ *  outer page wrappers were downgraded to plain nested blocks. */
+export function WorkmodeOrganizePanel() {
   const granted = useWorkmodeStore((s) => s.granted);
   const init = useWorkmodeStore((s) => s.init);
 

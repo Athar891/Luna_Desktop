@@ -9,11 +9,34 @@
 //! - events are parsed exactly once, in arrival order,
 //! - `close()` (or drop) ends the socket promptly and is idempotent.
 
+use super::diag;
 use super::events::{parse_server_event, ClientEvent, ServerEvent};
 use super::transport::{ConnectRequest, ReaderExitReason, RealtimeConnection, RealtimeConnector};
 use super::RealtimeError;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
+
+/// Logs one outbound protocol event's wire type before it goes on the socket — never the
+/// payload. Shares `diag`'s sequence/clock with inbound logging (below) and with `transport`'s
+/// close/error diagnostics, so all three interleave into one correlatable timeline.
+fn log_outbound_event(event: &ClientEvent) {
+    eprintln!(
+        "[LIVE_V2_DIAG] event=realtime_protocol_event seq={} ts_ms={} direction=outbound type={}",
+        diag::next_seq(),
+        diag::now_ts_ms(),
+        event.type_name()
+    );
+}
+
+/// Logs one inbound protocol event's wire type immediately after parsing — never the payload.
+fn log_inbound_event(event: &ServerEvent) {
+    eprintln!(
+        "[LIVE_V2_DIAG] event=realtime_protocol_event seq={} ts_ms={} direction=inbound type={}",
+        diag::next_seq(),
+        diag::now_ts_ms(),
+        event.type_name()
+    );
+}
 
 pub struct RealtimeSession {
     outgoing: Option<mpsc::Sender<String>>,
@@ -42,6 +65,7 @@ pub struct RealtimeSender(mpsc::Sender<String>);
 
 impl RealtimeSender {
     pub async fn send(&self, event: ClientEvent) -> Result<(), RealtimeError> {
+        log_outbound_event(&event);
         self.0.send(event.to_json()).await.map_err(|_| RealtimeError::ConnectionClosed)
     }
 }
@@ -59,6 +83,7 @@ impl RealtimeSession {
 
     pub async fn send(&self, event: ClientEvent) -> Result<(), RealtimeError> {
         let outgoing = self.outgoing.as_ref().ok_or(RealtimeError::ConnectionClosed)?;
+        log_outbound_event(&event);
         outgoing.send(event.to_json()).await.map_err(|_| RealtimeError::ConnectionClosed)
     }
 
@@ -87,7 +112,11 @@ impl RealtimeSession {
     /// them.
     pub async fn recv(&mut self) -> Option<RealtimeReceive> {
         match self.incoming.recv().await {
-            Some(raw) => Some(RealtimeReceive::Event(parse_server_event(&raw))),
+            Some(raw) => {
+                let event = parse_server_event(&raw);
+                log_inbound_event(&event);
+                Some(RealtimeReceive::Event(event))
+            }
             None => match self.reader_exit.try_recv() {
                 Ok(reason) => Some(RealtimeReceive::ReaderExited(reason)),
                 Err(_) => None,
@@ -200,6 +229,59 @@ mod tests {
         drop(remote.reader_exit); // published nothing — consumer-gone, per `ReaderStreamItem`'s design
         drop(remote.inject);
         assert_eq!(session.recv().await, None, "a reader exit with no published reason must never masquerade as ServerClose/StreamEnded/ReadError");
+    }
+
+    // ---- Protocol-level `[LIVE_V2_DIAG]` diagnostics: type-only logging must not change
+    // send/recv behavior. Log text itself is not asserted (no test-safe way to capture
+    // `eprintln!` without a writer seam, matching the discipline in `transport.rs`'s
+    // `reader_stream_diagnostics_tests`) — instead these prove the logging calls added to
+    // `send`/`recv` are inert with respect to the existing round-trip behavior, and that the
+    // logger functions themselves never panic across every event variant.
+
+    #[test]
+    fn log_outbound_event_does_not_panic_for_every_variant() {
+        log_outbound_event(&ClientEvent::SessionUpdate { session: json!({}) });
+        log_outbound_event(&ClientEvent::InputAudioAppend { audio_base64: "QUJD".into() });
+        log_outbound_event(&ClientEvent::UserContextItem { text: None, image_jpeg_base64: None });
+        log_outbound_event(&ClientEvent::FunctionCallOutput { call_id: "c1".into(), output: "ok".into() });
+        log_outbound_event(&ClientEvent::ResponseCreate { instructions: None });
+        log_outbound_event(&ClientEvent::ResponseCancel);
+        log_outbound_event(&ClientEvent::ItemTruncate { item_id: "i1".into(), audio_end_ms: 0 });
+    }
+
+    #[test]
+    fn log_inbound_event_does_not_panic_for_every_variant() {
+        log_inbound_event(&ServerEvent::SessionCreated);
+        log_inbound_event(&ServerEvent::Error { code: "e".into(), message: "m".into() });
+        log_inbound_event(&ServerEvent::Unknown { event_type: "rate_limits.updated".into() });
+    }
+
+    #[test]
+    fn outbound_and_inbound_logging_share_a_strictly_increasing_sequence() {
+        // The correlation property the controller relies on: interleaved outbound/inbound
+        // diagnostic lines share one counter, so their relative order is always recoverable.
+        let before = diag::next_seq();
+        log_outbound_event(&ClientEvent::ResponseCancel);
+        log_inbound_event(&ServerEvent::SessionCreated);
+        let after = diag::next_seq();
+        assert!(before < after, "seq must have advanced across both logging calls");
+    }
+
+    #[tokio::test]
+    async fn protocol_event_logging_leaves_send_and_recv_behavior_unchanged() {
+        // Same shape as `events_round_trip_in_order` / `connect_sends_session_update_first`,
+        // re-run to prove the diagnostics call added inside `send`/`recv` doesn't alter what
+        // those methods actually do.
+        let (mut session, mut remote) = connected().await;
+        let _initial = remote.sent.recv().await.expect("session.update frame from connect()");
+
+        session.send(ClientEvent::ResponseCancel).await.expect("send");
+        let sent = remote.sent.recv().await.expect("frame observed by the fake socket");
+        let parsed: Value = serde_json::from_str(&sent).unwrap();
+        assert_eq!(parsed["type"], "response.cancel");
+
+        remote.inject.send(r#"{"type":"session.created"}"#.into()).await.unwrap();
+        assert_eq!(session.recv().await, Some(RealtimeReceive::Event(ServerEvent::SessionCreated)));
     }
 
     #[tokio::test]

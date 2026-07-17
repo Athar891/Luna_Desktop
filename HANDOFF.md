@@ -1,6 +1,403 @@
 # Luna — Handoff Report
 
-**Written:** 2026-07-17, latest session — **Phase 12.2 (Planner Intelligence, Performance &
+**Written:** 2026-07-17, latest session — **Fixed a native macOS crash: clicking "Live Screen Share"
+panicked immediately with `failed overriding protocol method -[SCContentSharingPickerObserver
+contentSharingPicker:didCancelforStream:]: method not found`, during Objective-C class registration in
+`src-tauri/src/capture/picker.rs`.** User-reported as a macOS 26 (Tahoe, build 25F80)/ScreenCaptureKit
+compatibility investigation; investigated per the user's own required methodology (inspect `picker.rs`'s
+callbacks, inspect `objc2-screen-capture-kit`'s generated bindings, check for newer `objc2`/
+`objc2-screen-capture-kit` versions, diff Apple's protocol against the bindings) before touching any
+selector. Read this section before touching `src-tauri/src/capture/picker.rs`.
+
+**Root cause — not a macOS 26/ScreenCaptureKit compatibility break, not outdated bindings: a
+one-character selector typo already present in `picker.rs`.** `objc2-screen-capture-kit-0.3.2`'s
+generated `SCContentSharingPicker.rs` has a doc-comment typo carried over from Apple's own header
+comments — line 298's `///` doc line reads `contentSharingPicker:didCancelforStream:` (lowercase "f"),
+but the actual `#[unsafe(method(...))]` attribute three lines below it (the one that determines the real
+registered selector) reads `contentSharingPicker:didCancelForStream:` (capital "F") — matching Apple's
+real, compiled ScreenCaptureKit framework protocol. `picker.rs`'s `did_cancel` callback had matched the
+**doc-comment typo**, not the actual selector attribute, with an inline comment claiming this lowercase
+form was "verified against the bindings' own declaration" (it wasn't — the doc comment and the real
+selector disagree with each other inside the very same generated file). `objc2 0.6.4`'s `define_class!`
+macro validates every overridden selector against the live Objective-C runtime protocol object under
+`#[cfg(debug_assertions)]` (`objc2-0.6.4/src/__macro_helpers/define_class.rs:403-419`) — since
+`didCancelforStream:` doesn't exist in the real protocol, this panics with exactly the reported message,
+before any application logic runs. Confirmed both `objc2` (0.6.4) and `objc2-screen-capture-kit` (0.3.2)
+are already the latest published versions (`cargo info` against crates.io) — ruling out a
+dependency/binding upgrade as the fix.
+
+**Fix — one line, `src-tauri/src/capture/picker.rs`:** corrected the selector to
+`contentSharingPicker:didCancelForStream:` (capital "F"), matching both the bindings' real
+`#[unsafe(method(...))]` attribute and Apple's actual protocol; removed the now-incorrect "verified"
+comment. The other two observer callbacks (`didUpdateWithFilter:forStream:`,
+`contentSharingPickerStartDidFailWithError:`) already matched their real selectors exactly — confirmed by
+direct comparison, not assumed — so no other changes were needed or made.
+
+**Verified this session:** `cargo check --lib` / `cargo build --lib` clean (53 pre-existing warnings,
+none new). `cargo clippy --lib --all-features` clean for `capture/picker.rs` specifically;
+`cargo clippy --all-targets --all-features` for the whole crate hits a pre-existing
+`#[deny(clippy::erasing_op)]` failure in `src/overlay/geometry.rs:1201` (`0 * side`) — confirmed
+pre-existing and unrelated by stashing this session's one-line change and reproducing the identical
+failure on unmodified `HEAD`; left untouched as out of scope for this fix. `cargo test --lib`: **1302
+passing, 0 failed, 1 ignored**. `npm run build` (tsc + vite) clean. `npm run tauri build` succeeded
+end-to-end, producing `target/release/bundle/macos/Luna.app` and
+`target/release/bundle/dmg/Luna_0.1.0_aarch64.dmg`. **Real runtime validation, not just static checks**,
+on this actual machine (macOS 26.5.1 Tahoe, build 25F80 — matching the reported environment exactly):
+`npm run tauri dev` launched, and the user manually clicked "Live Screen Share," picked a source, and
+cancelled a separate attempt. The dev log shows `presentation_transition from=selecting_source
+to=connecting` (proof the native `SCContentSharingPicker` opened and returned a real selection) followed
+by normal session/cleanup transitions, with zero occurrences of "panic"/"abort"/"SIGABRT"/"SIGSEGV"
+anywhere in the log. The one failure that did occur in that session (`realtime_writer_exit
+reason=send_error`, `insufficient_quota`) is the OpenAI Realtime voice API hitting a billing/quota
+limit — unrelated to ScreenCaptureKit/the picker fix, out of scope.
+
+**Not fixed, not in scope:** the pre-existing `overlay/geometry.rs:1201` clippy `erasing_op` failure
+noted above — flagged for whoever next runs a full `cargo clippy --all-targets --all-features`, since it
+currently makes that exact command fail regardless of this session's change.
+
+**Recommendation for whoever resumes this:** this fix is narrowly scoped and complete — no further
+ScreenCaptureKit/picker work is indicated. Given the doc-comment/selector mismatch exists upstream in
+`objc2-screen-capture-kit`'s generated bindings (Apple's own header comment typo, faithfully reproduced
+by `header-translator`), it may be worth a small upstream issue/PR against `objc2` noting the misleading
+doc comment, though the generated code itself (the part that matters) is correct.
+
+---
+
+## -6. Actions tab merge status (read this first — supersedes nothing below, adds to it)
+
+**Written:** 2026-07-17, prior session — **"Computer tasks" and "Workmode" merged into a single
+"Actions" tab, frontend-only.** Direct user request ("can we merge computer task and workmode into
+one feature"), not part of the Phase 12.x planner-optimization arc — a UI/navigation consolidation,
+unrelated to `skills::intent`/`skills::planner`/`skills::engine` internals. Grounded via three parallel
+Explore agents (navigation/routing, the Skill Engine frontend+backend, the Workmode frontend+backend)
+plus one Plan agent that validated the approach against the actual file contents, then two rounds of
+`AskUserQuestion` locking scope before any edit. Read this section before touching `src/views/
+ActionsView.tsx`, `src/views/SkillsView.tsx`, `src/views/WorkmodeView.tsx`, `src/views/AppShell.tsx`,
+or the `View` union in `src/state/appStore.ts`.
+
+**Key finding that shaped the whole approach:** exploration confirmed the two features already share
+their entire "brain" on the backend — the Skill Engine's `OrganizeFolderCapability`
+(`src-tauri/src/skills/capabilities.rs:157-219`) calls `workmode::{scan, classify, plan}` wholesale and
+expands the result into `move_files` steps, which themselves reuse
+`workmode::validate::resolve_within_root` for path safety. File organization typed as a natural-
+language request into "Computer tasks" already worked end-to-end through `organize_folder` before this
+session. So the only actual duplication was the **surface layer**: two nav tabs, two page headers, and
+Workmode's dedicated folder-picker/scan-summary/grouped-plan-preview UI that "Computer tasks" had no
+equivalent of.
+
+**User's locked decisions** (via `AskUserQuestion`, two rounds): merge shape = "one tab, two panels"
+(keep both backends/stores/IPC/permission models completely untouched, unify only the presentation);
+tab name = "Actions"; permissions = unchanged (file organization keeps its dedicated per-folder
+`"workmode"` grant, other actions keep the per-skill `computer_control` gate).
+
+**What landed — a pure frontend composition change, zero `src-tauri/**` files touched:**
+1. **`src/views/SkillsView.tsx`** — exported function renamed `SkillsView` → `SkillsPanel`; stripped
+   its own page-level wrapper and header (icon/title/"screen control" pill) since `ActionsView` now
+   owns the single page header. No logic change — `useSkillStore` wiring, `ModeToggle`,
+   `ClarificationPanel`, `UnsupportedPanel`, `LiveProgress`, and every other internal helper are
+   untouched.
+2. **`src/views/WorkmodeView.tsx`** — exported function renamed `WorkmodeView` →
+   `WorkmodeOrganizePanel`. `Workspace()`'s wrapper downgraded from a full-page div to a plain nested
+   block (its own header — folder name, "write-capable" badge, "Change folder" — and its own
+   `rescan`-on-`scope` effect both stay inside it unchanged, since "Change folder" has no other home
+   once nested). `ActivationFlow()` needed actual judgment, not a mechanical swap: its prior layout was
+   a full-height *centering* flex (`flex:1` outer and inner, 78px icon, 40px padding) — meaningless
+   nested inside a collapsed disclosure — downgraded to a natural-height centered block (56px icon,
+   24px padding, no `flex:1`/`overflowY`). The `init()` mount effect moved from the old top-level
+   `WorkmodeView` into the renamed `WorkmodeOrganizePanel`.
+3. **`src/views/ActionsView.tsx`** (new file) — the single page wrapper (now the only element carrying
+   `flex:1`/`minWidth:0`/`overflowY:auto`, a role `SkillsView`/`Workspace` each used to hold
+   individually before this merge) with one header (`cpu` icon + "Actions" — `cpu` reused deliberately
+   since `src/components/Icon.tsx` has no bolt/lightning glyph and screen-control is the
+   expanded-by-default primary flow), then `<SkillsPanel/>`, a thin divider, then a collapsible
+   "Organize a folder" section built on the **existing native `<details>`/`<summary>` idiom already
+   established in `WorkmodeView.tsx`'s own `PlanPreviewCard`** (reused verbatim rather than inventing a
+   new controlled disclosure component) wrapping `<WorkmodeOrganizePanel/>`, collapsed by default. The
+   `<summary>` row shows the granted folder's name (via `workmodeStore.folderLabel()`) when one is
+   granted, so the collapsed state stays informative without expanding. No prop-drilling anywhere —
+   both panels source 100% of their state from their own Zustand stores, so the collapsed summary stays
+   in sync automatically.
+4. **`src/views/AppShell.tsx`** — `NAV_ITEMS`' two entries (`workmode`, `skills`) collapsed into one
+   (`{ view: "actions", icon: "cpu", label: "Actions" }`, kept in the position "Workmode" used to
+   occupy, right after "Files"); imports updated; `MainContent`'s switch collapsed to one
+   `case "actions": return <ActionsView />;`; the title-bar `WorkmodeBadge`'s visibility condition
+   changed from `view === "workmode"` to `view === "actions"` (the chip still appears whenever a
+   folder is granted and the Actions tab is open, regardless of whether the disclosure is expanded).
+5. **`src/state/appStore.ts`** — `View` union: dropped `"workmode" | "skills"`, added `"actions"`.
+   Confirmed `view` is never persisted (no `hydrate()` entry for it, default is `"chat"`), so there was
+   no stale stored value to migrate.
+
+**Accepted, disclosed redundancy:** once the disclosure is expanded with a folder granted, the user
+sees three folder indicators — the disclosure's own summary, `Workspace`'s internal header (which
+carries the only "Change folder" action), and the title-bar `WorkmodeBadge`. Left as-is per the
+"lowest risk" merge shape the user picked (each serves a genuinely different purpose: section label,
+active-folder actions, global-state chip) — flagged as a deliberate choice, not a miss, for whoever
+revisits this if it reads as cluttered in practice.
+
+**Files modified:** `src/views/SkillsView.tsx`, `src/views/WorkmodeView.tsx`, `src/views/AppShell.tsx`,
+`src/state/appStore.ts`. **New file:** `src/views/ActionsView.tsx`. **Explicitly untouched, confirmed
+by grep before starting** (no other file imports `SkillsView`/`WorkmodeView`): everything under
+`src-tauri/**`, `src/state/skillStore.ts`, `src/state/workmodeStore.ts`, `src/lib/ipc.ts`,
+`src/lib/skillErrors.ts`.
+
+**Verified this session:** `npx tsc --noEmit` clean — the strongest guardrail here, since
+`MainContent`'s `switch(view)` has no `default` and returns per case, so TypeScript's exhaustive check
+on the `View` union would have failed to compile on any missed case or renamed-import mismatch; it
+didn't. `npm test` — **43 passing** (unchanged from every prior session's frontend baseline), proving
+`skillStore`/`workmodeStore`'s own logic is genuinely untouched. `npm run build` clean (640ms, no new
+warnings, `tsc && vite build` both succeeded). **A real, live run**, not just static checks: `npm run
+tauri dev` was launched in the background on this actual macOS machine (this session, unlike every
+prior Phase 12 session, is *not* in a headless sandbox — a real GUI session was reachable). The Rust
+backend rebuilt clean (53 warnings, identical baseline) and a real Luna window opened; a screenshot
+(`screencapture -x`) confirmed the sidebar shows exactly **one "Actions" entry** (cpu icon, correct
+position between Files and Connectors) with no leftover "Workmode"/"Computer tasks" entries. The dev
+process was killed cleanly afterward (`pkill -f "target/debug/luna"` / `"tauri dev"`).
+
+**Not verified this session:** clicking into the Actions tab itself to visually confirm the merged
+panels/disclosure render correctly. `osascript`/System Events lacks assistive-access permission in
+this sandbox for both simulated clicks (`-25211`) and keystrokes (`1002`) — a different, narrower gap
+than the "no GUI session at all" limitation every prior Phase 12 session carried (a window genuinely
+rendered and was screenshotted this time; only *driving* it is blocked). A human should manually open
+the app, click "Actions," confirm: the screen-control request/plan/run flow works exactly as before,
+expanded by default; "Organize a folder" starts collapsed and expands to the familiar activation-or-
+workspace flow; a granted folder's name shows in the collapsed summary row; the title-bar badge still
+appears; no nested/double scrollbars; "Change folder" still works from inside the expanded panel.
+
+**Recommendation for whoever resumes this:** the manual click-through above is the single remaining
+verification step. No backend consolidation was attempted or is currently planned — `organize_folder`
+(Skill Engine) and `workmode_plan`/`workmode_execute` (dedicated commands) remain two parallel
+execution/journaling paths behind the same scan/classify/plan core, exactly as before this session;
+collapsing those into one path was explicitly ruled out by the user's "keep both backends" decision and
+would be a separate, much larger change if ever wanted. This session's work remains uncommitted, same
+as every phase before it.
+
+---
+
+## -5. Phase 12.4 status (read this first — supersedes nothing below, adds to it)
+
+**Written:** 2026-07-17, prior session — **Phase 12.4 (Deterministic Execution Fast Path,
+Verification & World-Context Policy) is complete.** The user's own explicit recommendation for this
+session's charter, given after reviewing Phase 12.3's handoff: one more optimization phase before any
+Phase 13 capability-breadth work, closing the latency gaps 12.1–12.3 left standing. Grounded via three
+parallel Explore agents (two hit the session's API rate limit mid-run; the third, plus direct reading
+of `commands/skills.rs`, `skills/engine.rs`, `skills/intent/fast_path.rs`, and `skills/metrics.rs`,
+gave complete coverage of the pipeline anyway), then two confirmed user decisions (execution fast path
+scoped to deterministic primitives only, browser search excluded; lightweight verification scoped to
+single-step `launch_app`/`focus_window` plans only), implemented under the approved plan
+(`/Users/athar/.claude/plans/my-recommendation-phase-12-4-groovy-cat.md`). Read this section before
+touching `commands::skills::skill_plan`, `skills::intent::fast_path`, `skills::engine::run`, or
+`skills::metrics`.
+
+**Root cause, confirmed by direct code reading, not assumed:** two gaps remained even after 12.3 made
+the *intent* stage fast for obvious requests:
+1. Only bare app-launch (`fast_path_launch`, 12.2F) skipped both the intent *and* planner LLM calls.
+   `click`/`press`/`type` requests were recognized deterministically at the intent stage
+   (`intent::fast_path::recognize`) but still fell through to a full **planner** LLM call — and its
+   own `world.snapshot()` — on a cold plan cache, despite being fully determined by the request text.
+2. `SkillEngine::run` unconditionally ran the full holistic `goal_verification::verify_goal_completion`
+   (a fresh `world.snapshot()` — screenshot + vision, up to an 8s stable-wait — plus up to two more
+   Ollama calls) after *every* successful run, including a bare "Open Finder" that had already
+   verified itself cheaply via `launch_app`'s own `frontmost_app_name()` check. This redundant
+   post-execution check was the single largest obstacle to a fast, perceptible app launch.
+
+**Two changes landed, both additive and narrowly scoped, plus instrumentation to measure the result:**
+
+1. **Execution fast path for deterministic primitives (12.4A).**
+   `skills::intent::fast_path::recognize_deterministic_action(request) -> Option<CapabilityInvocation>`
+   shares its parse (`parse_ui_action`) with the existing `recognize_ui_action`, so the goal string
+   and the synthesized invocation can never drift apart. `commands::skills::skill_plan` gained a
+   second fast-path branch (`fast_path_exec`), checked right after the existing bare-launch branch and
+   before intent analysis: a match on `click_element`/`press_key`/`type_text`, guarded by the same
+   "is this capability actually registered" check `fast_path_launch` already uses, goes straight to
+   `run_plan` with **zero LLM calls**. Deliberately excludes browser search (locked user decision) —
+   `search_in_browser` doesn't launch a browser or encode which engine to use, so direct synthesis
+   risked diverging from the planner's actual multi-step output; browser search keeps using the
+   12.3A intent fast path + planner + 12.2H plan cache, unchanged.
+2. **Lightweight verification policy (12.4B).** New pure helper
+   `skills::engine::plan_is_lightweight_verifiable(&[StepResult]) -> bool` — `true` for an empty plan
+   or a single `launch_app`/`focus_window` step (both already self-verify via
+   `platform::frontmost_app_name()`), `false` for everything else, including a single
+   `click_element`/`type_text`/`press_key` step (locked user decision: confirming a click or keystroke
+   genuinely needs a look at the screen, unlike confirming an app came to front). `SkillEngine::run()`
+   gates the existing 12H `goal_verification` call on this, leaving `goal_verification: None` (already
+   a valid, frontend-handled value) when skipped.
+3. **World-context policy (12.4C)** — not a new mechanism, a direct structural consequence of 1+2:
+   a fast-path-recognized request never reaches `analyze_intent`/`planner::plan`, so neither
+   pre-planning snapshot ever fires; a lightweight-verifiable run never reaches the post-execution
+   snapshot either. A recognized "Open Finder" now takes zero world snapshots end to end.
+4. **Latency instrumentation (12.4D).** `PlannerMetrics` gained `exec_fast_path_hits`,
+   `verification_run`, `verification_skipped` (kept in their own scope, same discipline as 12.3E's
+   `fast_path_hits`/`llm_intent_calls` — each counter answers one clean question), surfaced through
+   the existing `skill_metrics` command. `SkillEngine` now holds an `Arc<PlannerMetrics>` (constructed
+   once in `lib.rs`'s `.setup()`, the same `Arc` shared with `PlannerMetricsState`) since the
+   verification-skip decision is made inside `run()`, not at the command layer — the one deliberate,
+   justified deviation from 12.3E's "purely additive, no `SkillEngine` field" note, needed because this
+   decision genuinely lives one layer deeper than that one did. `skill_plan` also gained a `total_ms`
+   wall-clock timer spanning the whole command, logged on every branch.
+5. **Docs + tests.** New `docs/intelligent-planner.md` §16 (architecture, both policies, targets, a
+   manual acceptance checklist mirroring §15.1's). 12 new Rust tests: 4 for
+   `recognize_deterministic_action` (including a regression test asserting it agrees with
+   `recognize`'s own goal string), 4 for `plan_is_lightweight_verifiable`, 1 for the three new metrics
+   counters, 3 for `fast_path_exec` (mirroring `fast_path_launch`'s own three-test shape exactly, via
+   a small local `FixedCapability` test fixture).
+
+**Files modified:** `src-tauri/src/skills/intent/fast_path.rs` (`recognize_deterministic_action` +
+`parse_ui_action` refactor), `src-tauri/src/commands/skills.rs` (`fast_path_exec`, `total_ms` timing,
+metrics wiring, test fixture), `src-tauri/src/skills/engine.rs` (`plan_is_lightweight_verifiable`,
+gated `goal_verification` call, `metrics` field), `src-tauri/src/skills/metrics.rs` (three new
+counters), `src-tauri/src/lib.rs` (shared `Arc<PlannerMetrics>` construction/wiring — the one file
+outside the plan's original list, a small necessary consequence of `SkillEngine::new` gaining a
+`metrics` parameter), `docs/intelligent-planner.md` (new §16).
+
+**Verified this session:** `cargo build --lib` clean — 53 warnings, identical set to the 12.3 baseline,
+none in any file this session touched. `cargo clippy --lib --all-features` clean in every file this
+session touched (81 total warnings, all pre-existing and unrelated — confirmed by grepping the full
+output against each changed path). `cargo test --lib` (standard known-flaky skip list, §6): **1295
+passing**, 0 failed, 1 ignored — up from 1286 at the end of 12.3 (net +9 after the skip-list filter
+count itself shifted slightly session to session; all 12 new tests individually confirmed passing by
+name). No test skipped, disabled, or weakened to make the suite pass. No bare `cargo fmt` run this
+session (per the standing memory from 12.3's own process note).
+
+**Not verified this session, and cannot be by the agent — same standing limitation as every prior
+Phase 12 milestone:** an actual real-device pass (real Ollama instance, real macOS AX/GUI session).
+No live Ollama and no real GUI session reachable in this sandbox (confirmed again). A full manual
+acceptance checklist is written out in `docs/intelligent-planner.md` §16.6 for a human to run —
+specifically: confirming "Open Finder"'s `total_ms` actually reads under 300ms with no
+`goal_verify_ms` line; confirming a first-time "Search Google for X" reads under 500ms; confirming
+`click`/`press`/`type` requests show the new "fast path (deterministic action), no LLM call" log line
+yet still get a `goal_verify_ms` line afterward (the deliberate asymmetry between 16.1 and 16.2); and
+watching `exec_fast_path_hits`/`verification_run`/`verification_skipped` move as expected via
+`skill_metrics`. The performance targets in §16.5 (app launch <300ms, browser search <500ms, no LLM
+call for a deterministic request) are argued from calls/snapshots provably eliminated, not measured
+wall-clock — same honesty discipline as every prior phase's performance claims in this file.
+
+**Recommendation for whoever resumes this:** the real-device pass above is the single highest-value
+next step — nothing in this session (or any prior Phase 12 session) has been exercised against a live
+Ollama call or a real GUI session yet. Once that's done, Phase 13 (capability breadth — file
+organization/deletion/renaming, or window management, both still honest `Unsupported` refusals with no
+capability behind them) remains the next real gap per 12.3's own handoff, and should still be a fresh
+explicit user decision, not inferred here. This session's work remains uncommitted, same as every
+phase before it.
+
+---
+
+## -4. Phase 12.3 status (read this first — supersedes nothing below, adds to it)
+
+**Written:** 2026-07-17, prior session — **Phase 12.3 (Deterministic Intent Recognition, Planner
+Finalization & Acceptance) is complete.** Closes the one real-device regression 12.2's own manual
+checklist surfaced: "Search Google for Rust ownership" (and its GitHub/YouTube/StackOverflow
+siblings) could come back "still ambiguous after asking once," because Phase 12.2B's ask-once policy
+converts a *second* consecutive `NeedsClarification` into a hard `Unsupported` refusal — so one
+unlucky intent-LLM misjudgment on the clarified resubmission was enough to refuse a request that was
+never actually ambiguous. Root cause: every request, however lexically obvious, still went through a
+full Ollama intent call with no deterministic short-circuit ahead of it (the only existing fast path,
+12.2F's bare-launch shortcut, covered nothing but "open/launch/start &lt;app&gt;"). Read this before
+touching `skills::intent`, `skills::planner`, `skills::capabilities`, or `commands::skills`.
+
+**What landed, in dependency order, each sub-phase individually build/test/clippy-verified before the
+next began (per the phase brief's own mandatory incremental policy):**
+1. **`skills::intent::fast_path` (new module, 12.3A/B).** `intent.rs` → `intent/mod.rs` (directory
+   module, purely mechanical rename, `git mv`) so `fast_path.rs` could live alongside it.
+   `fast_path::recognize(request) -> Option<IntentAnalysis>` is a lexical classifier — no Ollama, no
+   `WorldModel`, no screen inspection, no capability execution, no planner call, exactly as the phase
+   brief mandates — checked in `commands::skills::skill_plan` *before* `intent::analyze_intent` is
+   ever called. On a match it returns `IntentAnalysis::Clear { goal, categories }` directly (the same
+   shape `analyze_intent`'s own `Clear` branch already produces); on `None` the caller falls through
+   to `analyze_intent` completely unchanged — ambiguous and unsupported requests still go through the
+   identical LLM-mediated path they always did.
+2. **Application launch.** Reuses the already-tested `planner::bare_launch_app_name` rather than a
+   second copy of the same rule — mostly redundant with 12.2F's stronger full-bypass shortcut (which
+   still runs first and skips the planner too), included for fast-path completeness/testability and as
+   a safety net if `launch_app` is ever unregistered.
+3. **Browser search (12.3C — the actual regression fix).** "search &lt;engine&gt; for &lt;query&gt;",
+   "search for &lt;query&gt;" (engine defaults to Google), "&lt;engine&gt; &lt;query&gt;" as a bare verb
+   (e.g. "google Rust ownership"), across Google/GitHub/YouTube/StackOverflow. Normalizes to `Search
+   {Engine} for "{query}"`, category `Browser`. Deliberately does **not** match a fully bare "search
+   &lt;query&gt;" with neither "for" nor a recognized engine — too easily a non-browser request in
+   disguise (e.g. "search my Downloads for invoices"); guessing wrong there would be exactly the kind
+   of invented workflow this phase forbids.
+4. **Simple UI actions.** "click &lt;description&gt;", "press &lt;key&gt;", "type &lt;text&gt;" — only
+   the lexical shape is recognized; which primitive actually applies and how to fill its own
+   schema-validated `params` stays entirely the planner's job, unchanged.
+5. **Window operations — deliberately not implemented.** No `close_window`/`maximize_window`/
+   `minimize_window` capability exists in the registry (confirmed by direct grep, not assumed); the
+   phase brief is explicit that fast-path recognition only applies "if the corresponding capability
+   already exists." Recognizing the shape with nothing for the planner to route it to would just
+   relabel an honest "no capability" refusal as a fast-path bug.
+6. **Observability (12.3D).** `skill_plan` now logs fast-path-matched vs. fast-path-skipped on every
+   call, plus the resulting `goal`/`categories`. `analyze_intent` now surfaces the model's own
+   self-reported `confidence` in every `Clear`/`NeedsClarification`/`Unsupported` log line (previously
+   parsed and consumed internally by the low-confidence override, never itself logged).
+   `planner::plan` now logs the `categories` it's filtering the vocabulary to, independent of outcome.
+7. **Local metrics (12.3E).** New `skills::metrics::PlannerMetrics` — relaxed atomic counters
+   (fast-path hits/misses, LLM intent calls, clarification/unsupported counts, planner
+   success/failure, average intent/planner latency), managed as its own Tauri state
+   (`PlannerMetricsState`) rather than a new `SkillEngine` field, so this is purely additive; readable
+   via the new `skill_metrics` command. Local-only, nothing sent anywhere. Deliberately scoped to only
+   the new 12.3A fast path, not 12.2F's older bare-launch shortcut, so the counters answer one clean
+   question ("how often does the new lexical classifier itself avoid an LLM call") rather than two
+   conflated ones.
+8. **Tests (12.3F).** 22 new Rust tests: 15 in `fast_path::tests` (every example shape in the phase
+   brief, plus negative-space proofs that "Clean my Downloads"/"Fix my files"/"Organize Desktop" and
+   "Delete folder"/"Rename file"/"Move folder"/all three window operations correctly return `None`,
+   i.e. still fall through to the LLM-mediated ambiguity/unsupported paths unchanged), 4 in
+   `metrics::tests`, 3 new registry-level regression tests in `capabilities::tests` proving the real,
+   fully-registered capability vocabulary (`primitive::register_all` + `composite::register_all` +
+   `capabilities::register_all`, not a synthetic fixture) actually narrows correctly under
+   `Browser`/`Application`/`UiInteraction` filtering — closing the gap between "the fast path assigns
+   category X" and "the planner actually sees the right capabilities when filtered to X."
+
+**A process note worth flagging for the next session:** a routine `cargo fmt` mid-session reformatted
+the entire crate (140+ files, pure line-rewrap noise) — the codebase is not itself rustfmt-clean (no
+`rustfmt.toml`, hand-formatted wide-line style throughout), so bare `cargo fmt` is unsafe to run here.
+Caught before committing anything; every unrelated file was reverted to `HEAD` and the six genuinely
+touched files (`skills/intent/mod.rs`, `skills/mod.rs`, `skills/planner.rs`, `skills/capabilities.rs`,
+`commands/skills.rs`, `lib.rs`) had their intended edits reapplied by hand on the pristine originals.
+Saved as a standing memory (`feedback_cargo_fmt.md`) so this doesn't recur. **Lesson for future
+sessions in this repo: never run bare `cargo fmt`; format only specific new/rewritten files if
+formatting is genuinely needed, or match the existing hand-formatted style by eye.**
+
+**Files modified:** `src-tauri/src/skills/intent.rs` → `src-tauri/src/skills/intent/mod.rs` (renamed,
+directory module), `src-tauri/src/skills/intent/fast_path.rs` (new), `src-tauri/src/skills/metrics.rs`
+(new), `src-tauri/src/skills/mod.rs` (module registration), `src-tauri/src/skills/planner.rs` (one new
+log line), `src-tauri/src/skills/capabilities.rs` (three new regression tests), `src-tauri/src/
+commands/skills.rs` (fast-path wiring, `PlannerMetricsState`, `skill_metrics` command), `src-tauri/
+src/lib.rs` (state/handler registration), `docs/intelligent-planner.md` (new §15, manual acceptance
+checklist, performance comparison — see there for the full architectural writeup). No frontend files
+touched this session — Phase 12.3 is entirely a backend intent/planner change; the existing
+`SkillPlanOutcome`/`ipc.ts` contract is unchanged, so no frontend work was needed or done.
+
+**Verified this session:** `cargo build --lib` clean — 53 warnings, identical set to the 12.2 baseline,
+none in any file this session touched. `cargo clippy --lib --all-features` clean in every file this
+session touched (81 total warnings, all pre-existing and unrelated — confirmed by grepping the full
+output against each changed path both before and after the `cargo fmt` cleanup). `cargo test --lib`
+(standard known-flaky skip list, §6): **1286 passing**, 0 failed, 1 ignored — up from 1261 at the end
+of 12.2 (net +25, some from the 22 tests listed above plus a small amount of suite growth between
+sessions; re-confirmed identical pass count both before and after the formatting cleanup, proving the
+revert-and-reapply introduced no regression). No test skipped, disabled, or weakened to make the suite
+pass.
+
+**Not verified this session, and cannot be by the agent — same standing limitation as every prior
+Phase 12 milestone:** an actual real-device pass (real Ollama instance, real macOS AX/GUI session).
+Confirmed again this session: no live Ollama and no real GUI session reachable in this sandbox. A full
+manual acceptance checklist (every example from the phase brief — the 7 fast-path requests, the 2
+ambiguous requests, the 3 unsupported requests) is written out in `docs/intelligent-planner.md` §15.1
+for a human to run before this phase is considered fully closed; a code-reasoning-based (not measured)
+performance comparison against 12.2 is in §15.2.
+
+**Recommendation for Phase 13:** with the planner now deterministic (12.1), intelligent (12.2), and
+fast for the obvious cases (12.3), the next real gap is capability breadth, not planner quality — the
+phase brief's own "Rule 1" (no new user-visible capabilities without explicit direction) has now held
+across three consecutive phases. File organization, deletion, and renaming are still honest
+`Unsupported` refusals (confirmed still true this session, `does_not_fast_path_requests_with_no_
+matching_capability`); window management has no capability at all. Either is a reasonable, well-scoped
+Phase 13 charter, but should be a fresh explicit user decision, not inferred here.
+
+---
+
+## -3. Phase 12.2 status (read this first — supersedes nothing below, adds to it)
+
+**Written:** 2026-07-17, earlier session — **Phase 12.2 (Planner Intelligence, Performance &
 Workflow Gating) is complete — no new user-visible capabilities, per Rule 1.** The user specified
 this phase directly, after reviewing Phase 12.1's manual-verification checklist: 12.1 made the
 planner *deterministic*; this phase's explicit charter was to make it *intelligent, fast, and

@@ -13,14 +13,21 @@ use serde::Serialize;
 use tauri::State;
 
 use crate::commands::chat::{OllamaClientState, DEFAULT_MODEL};
-use crate::skills::capability::CapabilityInvocation;
+use crate::skills::capability::{CapabilityInvocation, CapabilityRegistry};
 use crate::skills::engine::RunSummary;
 use crate::skills::intent::{self, IntentAnalysis};
+use crate::skills::metrics::{PlannerMetrics, PlannerMetricsSnapshot};
 use crate::skills::planner::PlanOutcome;
 use crate::skills::result::UnsupportedReasonCode;
 use crate::skills::{planner, ResumeDecision, RunMode, SkillEngine, SkillInput, SkillMetadata};
 
 pub struct SkillEngineState(pub Arc<SkillEngine>);
+
+/// Phase 12.3E — local-only planner/intent metrics, managed as their own Tauri state (rather than
+/// a new field on `SkillEngine`) so this is purely additive: `SkillEngine`'s own public API is
+/// untouched. See `skills::metrics` for what's actually counted and why.
+#[derive(Default)]
+pub struct PlannerMetricsState(pub Arc<PlannerMetrics>);
 
 fn parse_mode(mode: &str) -> Result<RunMode, String> {
     match mode {
@@ -72,6 +79,18 @@ fn fast_path_launch(request: &str, launch_app_registered: bool) -> Option<Capabi
     Some(CapabilityInvocation { capability: "launch_app".to_string(), params: serde_json::json!({ "app_name": app_name }) })
 }
 
+/// Phase 12.4A — a `click_element`/`press_key`/`type_text` request needs no model reasoning to
+/// decide which capability applies or how to fill its params, so it can skip both the intent and
+/// planner LLM calls entirely, exactly mirroring `fast_path_launch`'s own shape and safety
+/// discipline: the synthesized invocation still flows through the normal `run_plan -> resolve`
+/// path, so nothing about execution-time resolution (e.g. `click_element`'s AX element lookup) is
+/// skipped, only the reasoning that picked it.
+fn fast_path_exec(request: &str, capabilities: &CapabilityRegistry) -> Option<CapabilityInvocation> {
+    let invocation = intent::fast_path::recognize_deterministic_action(request)?;
+    capabilities.get(&invocation.capability)?;
+    Some(invocation)
+}
+
 /// Intent Analysis (12A/12B, `docs/intelligent-planner.md` §4/§5) runs first — informed by the
 /// same live `WorldModel` snapshot `planner::plan` itself takes — and an ambiguous request
 /// short-circuits here with no run ever journaled (`state.0.run_plan` — the only thing that
@@ -86,53 +105,106 @@ fn fast_path_launch(request: &str, launch_app_registered: bool) -> Option<Capabi
 /// `answerClarification`) — see `intent::analyze_intent`'s own doc comment for what this enforces.
 /// Also short-circuits via the fast path (12.2F, no LLM call at all) and the plan cache (12.2H, no
 /// planner LLM call) before ever reaching the full intent → plan pipeline.
+/// Phase 12.3E — a point-in-time read of the local planner/intent counters `skill_plan` maintains.
+/// Local only: nothing here is ever sent anywhere, it's purely for on-device diagnostics.
+#[tauri::command]
+pub fn skill_metrics(state: State<'_, PlannerMetricsState>) -> PlannerMetricsSnapshot {
+    state.0.snapshot()
+}
+
 #[tauri::command]
 pub async fn skill_plan(
     state: State<'_, SkillEngineState>,
     ollama: State<'_, OllamaClientState>,
+    metrics: State<'_, PlannerMetricsState>,
     request: String,
     mode: String,
     already_clarified: bool,
 ) -> Result<SkillPlanOutcome, String> {
     let run_mode = parse_mode(&mode)?;
+    // Phase 12.4D — a total wall-clock timer spanning every branch below, so the app-launch
+    // (<300ms) and browser-search (<500ms) latency targets are directly checkable against a single
+    // log line, rather than having to sum `intent_ms`/`plan_ms`/`goal_verify_ms` by hand.
+    let total_start = std::time::Instant::now();
 
     if let Some(invocation) = fast_path_launch(&request, state.0.capabilities().get("launch_app").is_some()) {
         let run_id = state.0.run_plan(vec![invocation], Some(&request), run_mode).await.map_err(|e| e.to_string())?;
-        tracing::info!(run_id, "skill_plan: fast path (bare app launch), no LLM call");
+        let total_ms = total_start.elapsed().as_millis() as u64;
+        tracing::info!(run_id, total_ms, "skill_plan: fast path (bare app launch), no LLM call");
+        return Ok(SkillPlanOutcome::Planned { run_id });
+    }
+
+    if let Some(invocation) = fast_path_exec(&request, state.0.capabilities()) {
+        metrics.0.record_exec_fast_path_hit();
+        let run_id = state.0.run_plan(vec![invocation], Some(&request), run_mode).await.map_err(|e| e.to_string())?;
+        let total_ms = total_start.elapsed().as_millis() as u64;
+        tracing::info!(run_id, total_ms, "skill_plan: fast path (deterministic action), no LLM call");
         return Ok(SkillPlanOutcome::Planned { run_id });
     }
 
     let intent_start = std::time::Instant::now();
-    let intent_result = intent::analyze_intent(&request, &ollama.0, DEFAULT_MODEL, state.0.capabilities(), state.0.world(), already_clarified).await;
+    let mut used_intent_llm = false;
+    let intent_result = match intent::fast_path::recognize(&request) {
+        Some(analysis) => {
+            metrics.0.record_fast_path_hit();
+            match &analysis {
+                IntentAnalysis::Clear { goal, categories } => tracing::info!(goal, ?categories, "skill_plan: fast path matched, no intent LLM call"),
+                _ => tracing::info!("skill_plan: fast path matched, no intent LLM call"),
+            }
+            analysis
+        }
+        None => {
+            metrics.0.record_fast_path_miss();
+            metrics.0.record_llm_intent_call();
+            used_intent_llm = true;
+            tracing::info!("skill_plan: fast path skipped, using intent LLM");
+            intent::analyze_intent(&request, &ollama.0, DEFAULT_MODEL, state.0.capabilities(), state.0.world(), already_clarified).await
+        }
+    };
     let intent_ms = intent_start.elapsed().as_millis() as u64;
+    if used_intent_llm {
+        metrics.0.record_intent_latency_ms(intent_ms);
+    }
     match intent_result {
         IntentAnalysis::NeedsClarification { question } => {
-            tracing::info!(intent_ms, "skill_plan: needs clarification");
+            metrics.0.record_clarification();
+            let total_ms = total_start.elapsed().as_millis() as u64;
+            tracing::info!(intent_ms, total_ms, "skill_plan: needs clarification");
             Ok(SkillPlanOutcome::NeedsClarification { question })
         }
         IntentAnalysis::Unsupported { reason, code } => {
-            tracing::info!(intent_ms, reason, ?code, "skill_plan: unsupported at intent stage");
+            metrics.0.record_unsupported();
+            let total_ms = total_start.elapsed().as_millis() as u64;
+            tracing::info!(intent_ms, total_ms, reason, ?code, "skill_plan: unsupported at intent stage");
             Ok(SkillPlanOutcome::Unsupported { reason, code })
         }
         IntentAnalysis::Clear { goal, categories } => {
             if let Some(invocations) = state.0.cached_plan(&goal).await {
+                metrics.0.record_planner_success();
                 let run_id = state.0.run_plan(invocations, Some(&request), run_mode).await.map_err(|e| e.to_string())?;
-                tracing::info!(intent_ms, run_id, "skill_plan: plan cache hit, no planner LLM call");
+                let total_ms = total_start.elapsed().as_millis() as u64;
+                tracing::info!(intent_ms, total_ms, run_id, goal, "skill_plan: plan cache hit, no planner LLM call");
                 return Ok(SkillPlanOutcome::Planned { run_id });
             }
 
             let plan_start = std::time::Instant::now();
             let outcome = planner::plan(&goal, &ollama.0, DEFAULT_MODEL, state.0.capabilities(), state.0.world(), &categories).await.map_err(|e| e.to_string())?;
             let plan_ms = plan_start.elapsed().as_millis() as u64;
+            metrics.0.record_planner_latency_ms(plan_ms);
             match outcome {
                 PlanOutcome::Unsupported { reason, code } => {
-                    tracing::info!(intent_ms, plan_ms, reason, ?code, "skill_plan: unsupported at planner stage");
+                    metrics.0.record_planner_failure();
+                    metrics.0.record_unsupported();
+                    let total_ms = total_start.elapsed().as_millis() as u64;
+                    tracing::info!(intent_ms, plan_ms, total_ms, reason, ?code, "skill_plan: unsupported at planner stage");
                     Ok(SkillPlanOutcome::Unsupported { reason, code })
                 }
                 PlanOutcome::Steps(invocations) => {
+                    metrics.0.record_planner_success();
                     state.0.cache_plan_if_safe(&goal, &invocations).await;
                     let run_id = state.0.run_plan(invocations, Some(&request), run_mode).await.map_err(|e| e.to_string())?;
-                    tracing::info!(intent_ms, plan_ms, run_id, "skill_plan: planned");
+                    let total_ms = total_start.elapsed().as_millis() as u64;
+                    tracing::info!(intent_ms, plan_ms, total_ms, run_id, goal, "skill_plan: planned");
                     Ok(SkillPlanOutcome::Planned { run_id })
                 }
             }
@@ -204,5 +276,67 @@ mod tests {
         // Defensive: even a textually-matching request must not synthesize an invocation for a
         // capability the registry doesn't actually have.
         assert!(fast_path_launch("open Finder", false).is_none());
+    }
+
+    // ==== fast_path_exec (Phase 12.4A) ====
+
+    struct FixedCapability {
+        descriptor: crate::skills::capability::CapabilityDescriptor,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::skills::capability::Capability for FixedCapability {
+        fn descriptor(&self) -> &crate::skills::capability::CapabilityDescriptor {
+            &self.descriptor
+        }
+        async fn resolve(&self, params: &serde_json::Value, _world: &crate::world::WorldModel) -> Result<Vec<crate::skills::capability::SkillStep>, crate::skills::result::SkillError> {
+            Ok(vec![crate::skills::capability::SkillStep::new(self.descriptor.name, params.clone())])
+        }
+    }
+
+    fn registry_with(names: &[&'static str]) -> CapabilityRegistry {
+        let mut registry = CapabilityRegistry::new();
+        for name in names {
+            registry.register(std::sync::Arc::new(FixedCapability {
+                descriptor: crate::skills::capability::CapabilityDescriptor {
+                    name,
+                    description: "test capability",
+                    params_schema: serde_json::json!({}),
+                    category: crate::skills::capability::CapabilityCategory::UiInteraction,
+                },
+            }));
+        }
+        registry
+    }
+
+    #[test]
+    fn fast_path_exec_fires_for_click_press_type_when_capability_is_registered() {
+        let registry = registry_with(&["click_element", "press_key", "type_text"]);
+
+        let click = fast_path_exec("click Save", &registry).unwrap();
+        assert_eq!(click.capability, "click_element");
+        assert_eq!(click.params["description"], "Save");
+
+        let press = fast_path_exec("press Enter", &registry).unwrap();
+        assert_eq!(press.capability, "press_key");
+
+        let type_action = fast_path_exec("type hello", &registry).unwrap();
+        assert_eq!(type_action.capability, "type_text");
+    }
+
+    #[test]
+    fn fast_path_exec_does_not_fire_when_the_capability_is_not_registered() {
+        // Defensive: even a textually-matching request must not synthesize an invocation for a
+        // capability the registry doesn't actually have — same discipline as `fast_path_launch`.
+        let registry = registry_with(&[]);
+        assert!(fast_path_exec("click Save", &registry).is_none());
+    }
+
+    #[test]
+    fn fast_path_exec_does_not_fire_for_an_unrelated_request() {
+        let registry = registry_with(&["click_element", "press_key", "type_text"]);
+        assert!(fast_path_exec("clean my Downloads", &registry).is_none());
+        assert!(fast_path_exec("open Finder", &registry).is_none());
+        assert!(fast_path_exec("search Google for Rust ownership", &registry).is_none());
     }
 }

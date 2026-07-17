@@ -27,6 +27,7 @@ pub mod engine;
 pub mod goal_verification;
 pub mod intent;
 pub mod metadata;
+pub mod metrics;
 pub mod planner;
 pub mod primitive;
 pub mod recovery;

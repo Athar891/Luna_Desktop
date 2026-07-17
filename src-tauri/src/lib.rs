@@ -56,7 +56,9 @@ use commands::live_share_voice::{
 use commands::memory::{delete_all_memories, delete_memory, list_memories, save_memory};
 use commands::permissions::{check_permission, grant_permission, list_permissions, revoke_all_permissions, revoke_permission};
 use commands::settings::{clear_openai_api_key, get_all_settings, get_setting, has_openai_api_key, save_openai_api_key, set_setting};
-use commands::skills::{skill_cancel, skill_describe, skill_get_run, skill_list, skill_plan, skill_resume, skill_run, skill_run_plan, SkillEngineState};
+use commands::skills::{
+    skill_cancel, skill_describe, skill_get_run, skill_list, skill_metrics, skill_plan, skill_resume, skill_run, skill_run_plan, PlannerMetricsState, SkillEngineState,
+};
 use commands::voice::{download_whisper_model, start_recording, stop_recording_and_transcribe, whisper_model_ready, VoiceState};
 use commands::workmode::{workmode_execute, workmode_plan, workmode_scan};
 use db::DbState;
@@ -189,6 +191,11 @@ pub fn run() {
             skills::capabilities::register_all(&mut skill_capabilities_mut, &skill_registry_mut);
             let skill_registry = Arc::new(skill_registry_mut);
             let skill_capabilities = Arc::new(skill_capabilities_mut);
+            // Phase 12.4B: constructed once here and shared (same `Arc`) between the engine (which
+            // records the verification-skip decision it makes internally) and `PlannerMetricsState`
+            // (which the `skill_metrics` command reads) — one counter set, not two independently
+            // drifting copies.
+            let skill_metrics = Arc::new(skills::metrics::PlannerMetrics::default());
             let skill_engine = Arc::new(skills::SkillEngine::new(
                 app.handle().clone(),
                 skill_ollama,
@@ -198,8 +205,10 @@ pub fn run() {
                 skill_input,
                 skill_registry,
                 skill_capabilities,
+                skill_metrics.clone(),
             ));
             app.manage(SkillEngineState(skill_engine));
+            app.manage(PlannerMetricsState(skill_metrics));
 
             app.manage(LiveShareState { runtime: live_share_runtime, coordinate_mapper, overlay });
             app.manage(LiveShareSessionControllerState(Arc::new(LiveShareSessionController::new())));
@@ -298,6 +307,7 @@ pub fn run() {
             skill_cancel,
             skill_get_run,
             skill_resume,
+            skill_metrics,
             start_gmail_oauth,
             cancel_gmail_oauth,
             sync_gmail_now,
